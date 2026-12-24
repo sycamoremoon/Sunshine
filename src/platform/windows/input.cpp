@@ -541,10 +541,11 @@ namespace platf {
     std::unique_ptr<winuhid::input_t> winuhid;  ///< Optional WinUHid keyboard/mouse devices.
 #endif
     enum class keyboard_mouse_backend_e {
-      virtualhid,
-      winuhid,
-      sendinput,
-    } keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid;  ///< Active keyboard/mouse policy.
+      virtualhid_backend,
+      winuhid_backend,
+      sendinput_backend,
+    };
+    keyboard_mouse_backend_e keyboard_mouse_backend;  ///< Active keyboard/mouse policy.
     std::unique_ptr<vigem_t> vigem;  ///< ViGEm fallback context.
   };
 
@@ -680,17 +681,18 @@ namespace platf {
   }  // namespace
 
   input_raw_t::input_raw_t():
-      virtualhid {lvh::BackendKind::platform_default, create_virtualhid_keyboard_mouse()} {
+      virtualhid {lvh::BackendKind::platform_default, create_virtualhid_keyboard_mouse()},
+      keyboard_mouse_backend {input_raw_t::keyboard_mouse_backend_e::virtualhid_backend} {
     using namespace config;
-    const auto requested = config::input.keyboard_mouse_driver;
+    const auto &requested = config::input.keyboard_mouse_driver;
 
     if (requested == KEYBOARD_MOUSE_DRIVER_SENDINPUT) {
-      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput;
+      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput_backend;
       BOOST_LOG(info) << "Windows SendInput keyboard/mouse backend selected"sv;
       return;
     }
     if (requested == KEYBOARD_MOUSE_DRIVER_VIRTUALHID) {
-      keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid;
+      keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid_backend;
       BOOST_LOG(info) << "libvirtualhid keyboard/mouse backend selected"sv;
       return;
     }
@@ -699,24 +701,24 @@ namespace platf {
     if (requested == KEYBOARD_MOUSE_DRIVER_AUTO || requested == KEYBOARD_MOUSE_DRIVER_WINUHID) {
       winuhid = std::make_unique<winuhid::input_t>();
       if (winuhid->init()) {
-        keyboard_mouse_backend = keyboard_mouse_backend_e::winuhid;
+        keyboard_mouse_backend = keyboard_mouse_backend_e::winuhid_backend;
         BOOST_LOG(info) << "WinUHid keyboard/mouse backend active"sv;
         return;
       }
       if (requested == KEYBOARD_MOUSE_DRIVER_AUTO) {
         BOOST_LOG(warning) << "WinUHid keyboard/mouse initialization failed; falling back to the current libvirtualhid keyboard/mouse backend"sv;
         virtualhid.enable_keyboard_mouse();
-        keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid;
+        keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid_backend;
         return;
       }
       BOOST_LOG(warning) << "WinUHid keyboard/mouse initialization failed; falling back to Windows SendInput"sv;
-      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput;
+      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput_backend;
       return;
     }
 #else
     if (requested == KEYBOARD_MOUSE_DRIVER_WINUHID) {
       BOOST_LOG(warning) << "WinUHid backend was requested but SUNSHINE_ENABLE_WINUHID is disabled; falling back to Windows SendInput"sv;
-      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput;
+      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput_backend;
       return;
     }
 #endif
@@ -725,7 +727,7 @@ namespace platf {
       virtualhid.refresh_keyboard();
       virtualhid.refresh_mouse();
     }
-    keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid;
+    keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid_backend;
   }
 
   /**
@@ -833,12 +835,12 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
       raw->winuhid->release_all();
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       raw->virtualhid.refresh_keyboard();
       raw->virtualhid.refresh_mouse();
     }
@@ -850,12 +852,12 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
       raw->winuhid->move_mouse(deltaX, deltaY);
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::move_mouse(raw->virtualhid, deltaX, deltaY);
     } else {
       sendinput_mouse_move(deltaX, deltaY);
@@ -868,12 +870,12 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
       raw->winuhid->move_mouse(deltaX, deltaY);
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::move_mouse(raw->virtualhid, touch_port, deltaX, deltaY);
     } else {
       sendinput_mouse_move(deltaX, deltaY);
@@ -885,7 +887,7 @@ namespace platf {
     if (!raw) {
       return;
     }
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::abs_mouse(raw->virtualhid, touch_port, x, y);
     } else {
       // WinUHid deliberately exposes only relative mouse input. Absolute
@@ -900,12 +902,12 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
       raw->winuhid->button_mouse(button, release);
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::button_mouse(raw->virtualhid, button, release);
     } else {
       sendinput_mouse_button(button, release);
@@ -918,12 +920,12 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
       raw->winuhid->scroll(distance);
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::scroll(raw->virtualhid, distance);
     } else {
       sendinput_mouse_wheel(distance, false);
@@ -936,12 +938,12 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
       raw->winuhid->hscroll(distance);
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::hscroll(raw->virtualhid, distance);
     } else {
       sendinput_mouse_wheel(distance, true);
@@ -954,11 +956,11 @@ namespace platf {
       return;
     }
 #if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid && raw->winuhid && raw->winuhid->keyboard_update(key_code, release, flags, extended)) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid && raw->winuhid->keyboard_update(key_code, release, flags, extended)) {
       return;
     }
 #endif
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::keyboard_update(raw->virtualhid, key_code, release, flags, extended);
     } else {
       sendinput_keyboard(key_code, release, extended);
@@ -970,7 +972,7 @@ namespace platf {
     if (!raw) {
       return;
     }
-    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid) {
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
       virtualhid::unicode(raw->virtualhid, utf8, size);
     } else {
       // Unicode text is intentionally not synthesized as HID usages.

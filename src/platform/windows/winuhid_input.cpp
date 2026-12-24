@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <ranges>
 #include <string>
@@ -176,12 +178,12 @@ namespace platf::winuhid {
     /**
      * @brief Format one Win32 error code for logs.
      *
-     * @param error Win32 error code.
+     * @param win32_code Win32 error code.
      * @return Human-readable error text with the numeric code.
      */
-    std::string win32_error(DWORD error) {
-      const std::error_code code {static_cast<int>(error), std::system_category()};
-      return code.message() + " (" + std::to_string(error) + ')';
+    std::string win32_error(const DWORD win32_code) {
+      const std::error_code code {static_cast<int>(win32_code), std::system_category()};
+      return std::format("{} ({})", code.message(), win32_code);
     }
 
     /**
@@ -193,8 +195,10 @@ namespace platf::winuhid {
      */
     void store_i16(mouse_report_t &report, std::size_t offset, std::int16_t value) {
       const auto bits = static_cast<std::uint16_t>(value);
-      report[offset] = static_cast<std::uint8_t>(bits & 0xFFU);
-      report[offset + 1] = static_cast<std::uint8_t>((bits >> 8U) & 0xFFU);
+      const auto low = static_cast<std::byte>(bits & 0xFFU);
+      const auto high = static_cast<std::byte>((bits >> 8U) & 0xFFU);
+      report[offset] = std::to_integer<std::uint8_t>(low);
+      report[offset + 1] = std::to_integer<std::uint8_t>(high);
     }
 
     /**
@@ -288,31 +292,33 @@ namespace platf::winuhid {
     return mouse_descriptor;
   }
 
-  key_update_result_t keyboard_state_t::update(const std::uint16_t key_code, const bool release, const std::uint8_t flags, const bool extended) {
-    if (const auto modifier = keyboard_modifier_bit(key_code)) {
-      const auto mask = static_cast<std::uint8_t>(1U << *modifier);
-      const auto modifier_key = static_cast<std::uint8_t>(key_code & 0x00FFU);
-      if (release) {
-        if (pressed_modifiers_.test(modifier_key)) {
-          pressed_modifiers_.reset(modifier_key);
-          if (modifier_counts_[*modifier] > 0U) {
-            --modifier_counts_[*modifier];
-          }
+  key_update_result_t keyboard_state_t::update_modifier(const unsigned modifier, const std::uint16_t key_code, const bool release) {
+    const auto mask = static_cast<std::byte>(1U << modifier);
+    const auto modifier_key = static_cast<std::uint8_t>(key_code & 0x00FFU);
+    if (release) {
+      if (pressed_modifiers_.test(modifier_key)) {
+        pressed_modifiers_.reset(modifier_key);
+        if (modifier_counts_[modifier] > 0U) {
+          --modifier_counts_[modifier];
         }
-      } else if (!pressed_modifiers_.test(modifier_key)) {
-        pressed_modifiers_.set(modifier_key);
-        ++modifier_counts_[*modifier];
       }
-      if (modifier_counts_[*modifier] != 0U) {
-        report_[0] |= mask;
-      } else {
-        report_[0] &= static_cast<std::uint8_t>(~mask);
-      }
-      return key_update_result_t::handled;
+    } else if (!pressed_modifiers_.test(modifier_key)) {
+      pressed_modifiers_.set(modifier_key);
+      ++modifier_counts_[modifier];
     }
+    auto modifiers = static_cast<std::byte>(report_[0]);
+    if (modifier_counts_[modifier] != 0U) {
+      modifiers |= mask;
+    } else {
+      modifiers &= ~mask;
+    }
+    report_[0] = std::to_integer<std::uint8_t>(modifiers);
+    return key_update_result_t::handled;
+  }
 
+  key_update_result_t keyboard_state_t::update_usage(const std::uint16_t key_code, const bool release, const std::uint8_t flags, const bool extended) {
     const auto usage = keyboard_usage(key_code, flags, extended);
-    if (!usage || *usage >= keyboard_usage_count) {
+    if (!usage.has_value() || *usage >= keyboard_usage_count) {
       return key_update_result_t::unsupported;
     }
 
@@ -363,6 +369,13 @@ namespace platf::winuhid {
     return key_update_result_t::handled;
   }
 
+  key_update_result_t keyboard_state_t::update(const std::uint16_t key_code, const bool release, const std::uint8_t flags, const bool extended) {
+    if (const auto modifier = keyboard_modifier_bit(key_code); modifier.has_value()) {
+      return update_modifier(*modifier, key_code, release);
+    }
+    return update_usage(key_code, release, flags, extended);
+  }
+
   void keyboard_state_t::clear() {
     report_.fill(0);
     pressed_usages_.fill(0);
@@ -398,12 +411,14 @@ namespace platf::winuhid {
         return false;
     }
 
-    const auto mask = static_cast<std::uint8_t>(1U << bit);
+    const auto mask = static_cast<std::byte>(1U << bit);
+    auto buttons = static_cast<std::byte>(buttons_);
     if (release) {
-      buttons_ &= static_cast<std::uint8_t>(~mask);
+      buttons &= ~mask;
     } else {
-      buttons_ |= mask;
+      buttons |= mask;
     }
+    buttons_ = std::to_integer<std::uint8_t>(buttons);
     return true;
   }
 
@@ -561,7 +576,7 @@ namespace platf::winuhid {
     /**
      * @brief Release devices and unload WinUHid.dll.
      */
-    void close() {
+    void close() noexcept {
       if (destroy_device) {
         if (mouse) {
           destroy_device(std::exchange(mouse, nullptr));
@@ -588,7 +603,7 @@ namespace platf::winuhid {
   input_t::input_t():
       impl_ {std::make_unique<impl_t>()} {}
 
-  input_t::~input_t() {
+  input_t::~input_t() noexcept {
     shutdown();
   }
 
@@ -613,10 +628,10 @@ namespace platf::winuhid {
 
     const auto interface_version = impl_->get_driver_interface_version();
     if (interface_version == 0) {
-      const auto error = GetLastError();
+      const auto last_error = GetLastError();
       BOOST_LOG(warning) << "WinUHid driver is not available: interface version query returned 0"sv;
-      if (error != ERROR_SUCCESS) {
-        BOOST_LOG(warning) << "WinUHid driver probe error: "sv << win32_error(error);
+      if (last_error != ERROR_SUCCESS) {
+        BOOST_LOG(warning) << "WinUHid driver probe error: "sv << win32_error(last_error);
       }
       impl_->close();
       return false;
@@ -665,7 +680,7 @@ namespace platf::winuhid {
     return true;
   }
 
-  void input_t::shutdown() {
+  void input_t::shutdown() noexcept {
     if (!impl_) {
       return;
     }

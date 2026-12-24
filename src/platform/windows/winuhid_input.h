@@ -91,6 +91,9 @@ namespace platf::winuhid {
     const keyboard_report_t &report() const;
 
   private:
+    key_update_result_t update_modifier(unsigned modifier, std::uint16_t key_code, bool release);
+    key_update_result_t update_usage(std::uint16_t key_code, bool release, std::uint8_t flags, bool extended);
+
     keyboard_report_t report_ {};  ///< Current complete keyboard state.
     std::array<std::uint8_t, 6> pressed_usages_ {};  ///< Ordinary usages in the six report slots.
     std::bitset<keyboard_usage_count> overflow_usages_ {};  ///< Usages kept on the fallback path until release.
@@ -167,7 +170,7 @@ namespace platf::winuhid {
   class input_t {
   public:
     input_t();
-    ~input_t();
+    ~input_t() noexcept;
 
     input_t(const input_t &) = delete;
     input_t &operator=(const input_t &) = delete;
@@ -184,7 +187,7 @@ namespace platf::winuhid {
     /**
      * @brief Release all state and destroy the WinUHid devices.
      */
-    void shutdown();
+    void shutdown() noexcept;
 
     /**
      * @brief Return whether both WinUHid devices are active.

@@ -7,17 +7,24 @@
 #include <Windows.h>
 
 // standard includes
+#include <array>
+#include <bit>
 #include <cstdint>
-#include <iomanip>
+#include <format>
 #include <iostream>
-#include <iterator>
 #include <set>
 #include <string>
-#include <vector>
 
 namespace {
-  HWND message_window = nullptr;  ///< Hidden window receiving Raw Input messages.
-  std::set<HANDLE> described_devices;  ///< Devices whose identity was already printed.
+  struct diagnostic_state_t {
+    HWND message_window = nullptr;  ///< Hidden window receiving Raw Input messages.
+    std::set<HANDLE> described_devices;  ///< Devices whose identity was already printed.
+  };
+
+  diagnostic_state_t &state() {
+    static diagnostic_state_t value;
+    return value;
+  }
 
   /**
    * @brief Print identity information for a Raw Input device once.
@@ -25,7 +32,7 @@ namespace {
    * @param device Raw Input device handle.
    */
   void describe_device(HANDLE device) {
-    if (!described_devices.insert(device).second) {
+    if (!state().described_devices.insert(device).second) {
       return;
     }
 
@@ -46,8 +53,7 @@ namespace {
 
     std::wcout << L"Device handle=" << device << L" name=" << name;
     if (has_info && info.dwType == RIM_TYPEHID) {
-      std::wcout << L" VID=0x" << std::hex << std::setw(4) << std::setfill(L'0') << info.hid.dwVendorId
-                 << L" PID=0x" << std::setw(4) << info.hid.dwProductId << std::dec;
+      std::wcout << std::format(L" VID=0x{:04X} PID=0x{:04X}", info.hid.dwVendorId, info.hid.dwProductId);
     }
     std::wcout << L" type=" << (has_info ? info.dwType : static_cast<DWORD>(-1)) << L'\n';
   }
@@ -63,28 +69,18 @@ namespace {
       return;
     }
 
-    std::vector<std::uint8_t> buffer(size);
-    if (GetRawInputData(raw_input_handle, RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) != size) {
+    RAWINPUT input {};
+    if (size > sizeof(input) || GetRawInputData(raw_input_handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) != size) {
       return;
     }
 
-    const auto *input = reinterpret_cast<const RAWINPUT *>(buffer.data());
-    describe_device(input->header.hDevice);
-    if (input->header.dwType == RIM_TYPEKEYBOARD) {
-      const auto &keyboard = input->data.keyboard;
-      std::cout << "Keyboard device=" << input->header.hDevice
-                << " make=0x" << std::hex << keyboard.MakeCode
-                << " flags=0x" << keyboard.Flags
-                << " vkey=0x" << keyboard.VKey
-                << " message=0x" << keyboard.Message << std::dec
-                << ((keyboard.Flags & RI_KEY_BREAK) ? " break" : " make") << '\n';
-    } else if (input->header.dwType == RIM_TYPEMOUSE) {
-      const auto &mouse = input->data.mouse;
-      std::cout << "Mouse device=" << input->header.hDevice
-                << " dx=" << mouse.lLastX
-                << " dy=" << mouse.lLastY
-                << " buttonFlags=0x" << std::hex << mouse.usButtonFlags
-                << " buttonData=0x" << mouse.usButtonData << std::dec << '\n';
+    describe_device(input.header.hDevice);
+    if (input.header.dwType == RIM_TYPEKEYBOARD) {
+      const auto &keyboard = input.data.keyboard;
+      std::cout << std::format("Keyboard device={:p} make=0x{:X} flags=0x{:X} vkey=0x{:X} message=0x{:X}{}\n", static_cast<const void *>(input.header.hDevice), keyboard.MakeCode, keyboard.Flags, keyboard.VKey, keyboard.Message, (keyboard.Flags & RI_KEY_BREAK) != 0 ? " break" : " make");
+    } else if (input.header.dwType == RIM_TYPEMOUSE) {
+      const auto &mouse = input.data.mouse;
+      std::cout << std::format("Mouse device={:p} dx={} dy={} buttonFlags=0x{:X} buttonData=0x{:X}\n", static_cast<const void *>(input.header.hDevice), mouse.lLastX, mouse.lLastY, mouse.usButtonFlags, mouse.usButtonData);
     }
   }
 
@@ -99,7 +95,7 @@ namespace {
    */
   LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INPUT) {
-      print_raw_input(reinterpret_cast<HRAWINPUT>(lparam));
+      print_raw_input(std::bit_cast<HRAWINPUT>(lparam));
       return 0;
     }
     if (message == WM_CLOSE) {
@@ -121,8 +117,8 @@ namespace {
    */
   BOOL WINAPI console_control_handler(DWORD control_type) {
     if (control_type == CTRL_C_EVENT || control_type == CTRL_BREAK_EVENT || control_type == CTRL_CLOSE_EVENT) {
-      if (message_window) {
-        PostMessageW(message_window, WM_CLOSE, 0, 0);
+      if (state().message_window) {
+        PostMessageW(state().message_window, WM_CLOSE, 0, 0);
       }
       return TRUE;
     }
@@ -146,7 +142,7 @@ int main() {
     return 1;
   }
 
-  message_window = CreateWindowExW(
+  state().message_window = CreateWindowExW(
     0,
     window_class.lpszClassName,
     L"Sunshine Raw Input Diagnostic",
@@ -160,16 +156,16 @@ int main() {
     instance,
     nullptr
   );
-  if (!message_window) {
+  if (!state().message_window) {
     std::cerr << "CreateWindowExW failed: " << GetLastError() << '\n';
     return 1;
   }
 
-  const RAWINPUTDEVICE devices[] {
-    {0x01, 0x06, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, message_window},  // Keyboard.
-    {0x01, 0x02, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, message_window},  // Mouse.
-  };
-  if (!RegisterRawInputDevices(devices, static_cast<UINT>(std::size(devices)), sizeof(RAWINPUTDEVICE))) {
+  if (const std::array<RAWINPUTDEVICE, 2> devices {{
+        {0x01, 0x06, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, state().message_window},  // Keyboard.
+        {0x01, 0x02, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, state().message_window},  // Mouse.
+      }};
+      !RegisterRawInputDevices(devices.data(), static_cast<UINT>(devices.size()), sizeof(RAWINPUTDEVICE))) {
     std::cerr << "RegisterRawInputDevices failed: " << GetLastError() << '\n';
     return 1;
   }
