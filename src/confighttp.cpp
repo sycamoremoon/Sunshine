@@ -8,6 +8,7 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <filesystem>
 #include <format>
@@ -27,12 +28,19 @@
 #include <Simple-Web-Server/crypto.hpp>
 #include <Simple-Web-Server/server_https.hpp>
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   #include "platform/virtualhid_input.h"
+#endif
+
+#ifdef _WIN32
   #include "platform/windows/misc.h"
   #include "platform/windows/utf_utils.h"
 
   #include <Windows.h>
+#elif defined(__APPLE__)
+  #include "platform/macos/misc.h"
+
+  #include <CoreFoundation/CoreFoundation.h>
 #endif
 
 // local includes
@@ -48,8 +56,10 @@
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
+#include "platform/permissions.h"
 #include "process.h"
 #include "rtsp.h"
+#include "sunshine/update_defaults.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
@@ -83,6 +93,9 @@ namespace confighttp {
 
   namespace {
     using license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Provider for the current libvirtualhid license status.
+#ifdef SUNSHINE_TESTS
+    std::optional<nlohmann::json> permission_status_override;  ///< Deterministic permission statuses for HTTP tests.
+#endif
 #if defined(linux) || defined(__FreeBSD__) || defined(SUNSHINE_TESTS)
     using portal_token_path_provider_t = std::function<fs::path()>;  ///< Provider for the XDG Portal token path.
 #endif
@@ -114,11 +127,11 @@ namespace confighttp {
     auto &portal_token_path_provider() {
   #ifdef SUNSHINE_TESTS
       static portal_token_path_provider_t path_provider = []() {
-        return platf::appdata() / "portal_token";
+        return platf::get_xdg_restore_token_path();
       };
   #else
       static const portal_token_path_provider_t path_provider = []() {
-        return platf::appdata() / "portal_token";
+        return platf::get_xdg_restore_token_path();
       };
   #endif
       return path_provider;
@@ -177,7 +190,7 @@ namespace confighttp {
 
   void reset_portal_token_path_provider_for_testing() {
     portal_token_path_provider() = []() {
-      return platf::appdata() / "portal_token";
+      return platf::get_xdg_restore_token_path();
     };
   }
 
@@ -208,7 +221,12 @@ namespace confighttp {
    */
   constexpr auto CSRF_TOKEN_LIFETIME = std::chrono::hours(1);  // Tokens valid for 1 hour
 
-  constexpr std::string_view libvirtualhid_minimum_version = LIBVIRTUALHID_MINIMUM_VERSION;  ///< Minimum supported libvirtualhid driver version.
+#ifndef __APPLE__
+  constexpr std::string_view libvirtualhid_minimum_version = LIBVIRTUALHID_MINIMUM_VERSION;  ///< Minimum supported Windows broker version.
+#endif
+#ifdef __APPLE__
+  constexpr std::string_view libvirtualhid_macos_minimum_version = LIBVIRTUALHID_MACOS_MINIMUM_VERSION;  ///< Minimum supported macOS broker bundle version.
+#endif
   constexpr auto VIGEMBUS_MINIMUM_VERSION = "1.17.0.0"sv;  ///< Minimum supported ViGEmBus fallback driver version.  // NOSONAR(cpp:S1313): not an IP address
 
   /**
@@ -509,6 +527,42 @@ namespace confighttp {
 
 #endif
 
+#ifdef __APPLE__
+  /**
+   * @brief Read the installed macOS Virtual HID Broker app version.
+   *
+   * @return Three-part bundle version, or empty when the app is unavailable.
+   */
+  std::string read_libvirtualhid_broker_version() {
+    const auto bundle_url = CFURLCreateWithFileSystemPath(
+      kCFAllocatorDefault,
+      CFSTR("/Applications/VirtualHIDBroker.app"),
+      kCFURLPOSIXPathStyle,
+      true
+    );
+    if (!bundle_url) {
+      return {};
+    }
+
+    const auto bundle = CFBundleCreate(kCFAllocatorDefault, bundle_url);
+    CFRelease(bundle_url);
+    if (!bundle) {
+      return {};
+    }
+
+    std::string version;
+    const auto value = CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("CFBundleShortVersionString"));
+    if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
+      std::array<char, 64> buffer {};
+      if (CFStringGetCString(static_cast<CFStringRef>(value), buffer.data(), buffer.size(), kCFStringEncodingUTF8)) {
+        version = buffer.data();
+      }
+    }
+    CFRelease(bundle);
+    return version;
+  }
+#endif
+
   /**
    * @brief Log the request details.
    * @param request The HTTP request object.
@@ -569,6 +623,80 @@ namespace confighttp {
     response->write(code, tree.dump(), headers);
   }
 
+  std::string_view web_ui_base_path_of(const std::string_view request_path) {
+    const std::string_view base_path = config::sunshine.web_ui_base_path;
+    if (base_path.empty() || !request_path.starts_with(base_path)) {
+      return {};
+    }
+    if (request_path.size() == base_path.size() || request_path[base_path.size()] == '/') {
+      return base_path;
+    }
+    return {};
+  }
+
+  std::string_view strip_web_ui_base_path(const std::string_view request_path) {
+    const auto relative_path = request_path.substr(web_ui_base_path_of(request_path).size());
+    return relative_path.empty() ? "/"sv : relative_path;
+  }
+
+  std::string web_ui_route(const std::string_view pattern) {
+    const std::string_view base_path = config::sunshine.web_ui_base_path;
+    if (base_path.empty() || !pattern.starts_with("^/"sv)) {
+      return std::string {pattern};
+    }
+
+    // normalize_web_ui_base_path() only accepts letters, digits and "-._~/", so '.' is the only regex metacharacter
+    std::string escaped;
+    for (const char ch : base_path) {
+      if (ch == '.') {
+        escaped += '\\';
+      }
+      escaped += ch;
+    }
+    // Either consume the base path, or require that the request is not under it. A request under the base path is
+    // thus dispatched by its path relative to the base path only, even when that whole path also matches the route
+    // directly, such as "/welcome/" for the "^/welcome/?$" route with the base path "/welcome".
+    return std::format("^(?:{0}|(?!{0}(?:/|$))){1}", escaped, pattern.substr(1));
+  }
+
+  std::string web_ui_page_content(std::string content, const std::string_view base_path) {
+    constexpr auto root_base_element = R"(<base href="/" />)"sv;
+    if (base_path.empty()) {
+      return content;
+    }
+
+    const auto position = content.find(root_base_element);
+    if (position == std::string::npos) {
+      BOOST_LOG(warning) << "Web UI: the entry document has no root base element, so web_ui_base_path cannot be applied"sv;
+      return content;
+    }
+
+    std::string href;
+    for (const char ch : std::format("{}/", base_path)) {
+      switch (ch) {
+        case '&':
+          href += "&amp;";
+          break;
+        case '<':
+          href += "&lt;";
+          break;
+        case '>':
+          href += "&gt;";
+          break;
+        case '"':
+          href += "&quot;";
+          break;
+        case '\'':
+          href += "&#39;";
+          break;
+        default:
+          href += ch;
+      }
+    }
+    content.replace(position, root_base_element.size(), std::format(R"(<base href="{}" />)", href));
+    return content;
+  }
+
   /**
    * @brief Send a redirect response.
    * @param response The HTTP response object.
@@ -578,8 +706,9 @@ namespace confighttp {
   void send_redirect(const resp_https_t &response, const req_https_t &request, const char *path) {
     auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
     BOOST_LOG(info) << "Web UI: ["sv << address << "] -- not authorized"sv;
+    const auto location = std::format("{}{}", web_ui_base_path_of(request->path), path);
     const SimpleWeb::CaseInsensitiveMultimap headers {
-      {"Location", path},
+      {"Location", location},
       {"X-Frame-Options", "DENY"},
       {"Content-Security-Policy", "frame-ancestors 'none';"}
     };
@@ -637,11 +766,11 @@ namespace confighttp {
 
   /**
    * @brief Send a 404 Not Found response.
+   *
    * @param response The HTTP response object.
-   * @param request The HTTP request object.
    * @param error_message The error message to include in the response.
    */
-  void not_found(const resp_https_t &response, [[maybe_unused]] const req_https_t &request, const std::string &error_message) {
+  void not_found(const resp_https_t &response, const std::string &error_message) {
     constexpr auto code = SimpleWeb::StatusCode::client_error_not_found;
 
     nlohmann::json tree;
@@ -658,11 +787,11 @@ namespace confighttp {
 
   /**
    * @brief Send a 400 Bad Request response.
+   *
    * @param response The HTTP response object.
-   * @param request The HTTP request object.
    * @param error_message The error message to include in the response.
    */
-  void bad_request(const resp_https_t &response, [[maybe_unused]] const req_https_t &request, const std::string &error_message) {
+  void bad_request(const resp_https_t &response, const std::string &error_message) {
     constexpr auto code = SimpleWeb::StatusCode::client_error_bad_request;
 
     nlohmann::json tree;
@@ -684,7 +813,7 @@ namespace confighttp {
   bool check_content_type(const resp_https_t &response, const req_https_t &request, const std::string_view &contentType) {
     const auto requestContentType = request->header.find("content-type");
     if (requestContentType == request->header.end()) {
-      bad_request(response, request, "Content type not provided");
+      bad_request(response, "Content type not provided");
       return false;
     }
     // Extract the media type part before any parameters (e.g., charset)
@@ -701,7 +830,7 @@ namespace confighttp {
     boost::algorithm::to_lower(expectedContentType);
 
     if (actualContentType != expectedContentType) {
-      bad_request(response, request, "Content type mismatch");
+      bad_request(response, "Content type mismatch");
       return false;
     }
     return true;
@@ -768,7 +897,7 @@ namespace confighttp {
     if (token_it == csrf_tokens.end()) {
       auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
       BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF token validation failed: no token found for client"sv;
-      bad_request(response, request, "Invalid CSRF token");
+      bad_request(response, "Invalid CSRF token");
       return false;
     }
 
@@ -776,14 +905,14 @@ namespace confighttp {
       csrf_tokens.erase(token_it);
       auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
       BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF token validation failed: token expired"sv;
-      bad_request(response, request, "CSRF token expired");
+      bad_request(response, "CSRF token expired");
       return false;
     }
 
     if (token_it->second.token != provided_token) {
       auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
       BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF token validation failed: token mismatch"sv;
-      bad_request(response, request, "Invalid CSRF token");
+      bad_request(response, "Invalid CSRF token");
       return false;
     }
 
@@ -841,7 +970,7 @@ namespace confighttp {
         auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
         BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF protection blocked request from origin: "sv << blocked_origin;
         BOOST_LOG(error) << "Web UI: To allow this origin, add it to the 'csrf_allowed_origins' option in your Sunshine configuration"sv;
-        bad_request(response, request, "Missing CSRF token");
+        bad_request(response, "Missing CSRF token");
         return false;
       }
 
@@ -855,17 +984,17 @@ namespace confighttp {
   /**
    * @brief Validates the application index and sends an error response if invalid.
    */
-  bool check_app_index(const resp_https_t &response, const req_https_t &request, int index) {
+  bool check_app_index(const resp_https_t &response, int index) {
     std::string file = file_handler::read_file(config::stream.file_apps.c_str());
     nlohmann::json file_tree = nlohmann::json::parse(file);
     if (const auto &apps = file_tree["apps"]; index < 0 || index >= static_cast<int>(apps.size())) {
-      std::string error;
+      std::string error_message;
       if (const int max_index = static_cast<int>(apps.size()) - 1; max_index < 0) {
-        error = "No applications found";
+        error_message = "No applications found";
       } else {
-        error = std::format("'index' {} out of range, max index is {}", index, max_index);
+        error_message = std::format("'index' {} out of range, max index is {}", index, max_index);
       }
-      bad_request(response, request, error);
+      bad_request(response, error_message);
       return false;
     }
     return true;
@@ -884,7 +1013,7 @@ namespace confighttp {
 
     print_req(request);
 
-    const std::string content = file_handler::read_file(WEB_DIR "index.html");
+    const std::string content = web_ui_page_content(file_handler::read_file(WEB_DIR "index.html"), web_ui_base_path_of(request->path));
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "text/html; charset=utf-8");
 
@@ -896,13 +1025,13 @@ namespace confighttp {
   }
 
   void getFallbackPage(const resp_https_t &response, const req_https_t &request) {
-    const std::string_view path = request->path;
+    const std::string_view path = strip_web_ui_base_path(request->path);
     const auto has_server_prefix = [path](const std::string_view prefix) {
       return path == prefix || (path.starts_with(prefix) && path.length() > prefix.length() && path[prefix.length()] == '/');
     };
 
     if (has_server_prefix("/api") || has_server_prefix("/assets") || has_server_prefix("/images")) {
-      not_found(response, request);
+      not_found(response);
       return;
     }
 
@@ -967,16 +1096,16 @@ namespace confighttp {
     fs::path nodeModulesPath(webDirPath / "assets");
 
     // .relative_path is needed to shed any leading slash that might exist in the request path
-    auto filePath = fs::weakly_canonical(webDirPath / fs::path(request->path).relative_path());
+    auto filePath = fs::weakly_canonical(webDirPath / fs::path(strip_web_ui_base_path(request->path)).relative_path());
 
     // Don't do anything if the file does not exist or is outside the assets directory
     if (!isChildPath(filePath, nodeModulesPath)) {
       BOOST_LOG(warning) << "Someone requested a path " << filePath << " that is outside the assets folder";
-      bad_request(response, request);
+      bad_request(response);
       return;
     }
     if (!fs::exists(filePath)) {
-      not_found(response, request);
+      not_found(response);
       return;
     }
 
@@ -986,7 +1115,7 @@ namespace confighttp {
     auto mimeType = mime_types.find(relPath.extension().string().substr(1));
     // check if the extension is in the map at the x position
     if (mimeType == mime_types.end()) {
-      bad_request(response, request);
+      bad_request(response);
       return;
     }
 
@@ -1077,8 +1206,105 @@ namespace confighttp {
       send_response(response, file_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "GetApps: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
+  }
+
+  /**
+   * @brief Remove object members whose values are JSON null.
+   *
+   * @param object JSON object to mutate.
+   * @param members Member names to inspect.
+   */
+  void erase_null_members(nlohmann::json &object, std::initializer_list<const char *> members) {
+    for (const char *member : members) {
+      if (object.contains(member) && object[member].is_null()) {
+        object.erase(member);
+      }
+    }
+  }
+
+  /**
+   * @brief Drop empty or invalid prep-cmd arrays and null prep-command members.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_prep_cmd_field(nlohmann::json &input_tree) {
+    if (!input_tree.contains("prep-cmd")) {
+      return;
+    }
+    if (!input_tree["prep-cmd"].is_array() || input_tree["prep-cmd"].empty()) {
+      input_tree.erase("prep-cmd");
+      return;
+    }
+
+    for (auto &cmd : input_tree["prep-cmd"]) {
+      if (!cmd.is_object()) {
+        continue;
+      }
+      erase_null_members(cmd, {"do", "undo", "elevated"});
+    }
+  }
+
+  /**
+   * @brief Drop empty or invalid detached command arrays.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_detached_field(nlohmann::json &input_tree) {
+    if (!input_tree.contains("detached")) {
+      return;
+    }
+    if (!input_tree["detached"].is_array() || input_tree["detached"].empty()) {
+      input_tree.erase("detached");
+    }
+  }
+
+  /**
+   * @brief Trim cover paths and omit missing, non-string, empty, or whitespace-only values.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_image_path_field(nlohmann::json &input_tree) {
+    std::string image_path;
+    if (input_tree.contains("image-path") && input_tree["image-path"].is_string()) {
+      image_path = input_tree["image-path"].get<std::string>();
+    }
+    boost::trim(image_path);
+    if (image_path.empty()) {
+      input_tree.erase("image-path");
+      return;
+    }
+    input_tree["image-path"] = image_path;
+  }
+
+  /**
+   * @brief Omit null optional application fields and normalize empty collections and cover paths.
+   *
+   * Required `name`/`index` handling stays with the caller. Explicit `false` and `0` values are kept.
+   * Null `do`, `undo`, and `elevated` members are removed from preparation-command objects.
+   * Missing, non-string, empty, or whitespace-only image-path values are omitted from the saved
+   * application. Nonempty string values are trimmed before saving.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_optional_app_fields(nlohmann::json &input_tree) {
+    erase_null_members(input_tree, {
+                                     "prep-cmd",
+                                     "detached",
+                                     "exclude-global-prep-cmd",
+                                     "elevated",
+                                     "auto-detach",
+                                     "wait-all",
+                                     "exit-timeout",
+                                     "cmd",
+                                     "output",
+                                     "working-dir",
+                                     "image-path",
+                                   });
+    normalize_prep_cmd_field(input_tree);
+    normalize_detached_field(input_tree);
+    normalize_image_path_field(input_tree);
   }
 
   /**
@@ -1111,6 +1337,10 @@ namespace confighttp {
    * }
    * @endcode
    *
+   * Missing, non-string, empty, or whitespace-only image-path values are omitted
+   * from the saved application. Nonempty string values are trimmed before saving.
+   * Null optional fields are omitted before persistence; explicit `false` and `0` are preserved.
+   *
    * @api_examples{/api/apps|:| POST|:| {"name":"Hello, World!","index":-1}}
    */
   void saveApp(const resp_https_t &response, const req_https_t &request) {
@@ -1138,13 +1368,7 @@ namespace confighttp {
       BOOST_LOG(info) << file;
       nlohmann::json file_tree = nlohmann::json::parse(file);
 
-      if (input_tree["prep-cmd"].empty()) {
-        input_tree.erase("prep-cmd");
-      }
-
-      if (input_tree["detached"].empty()) {
-        input_tree.erase("detached");
-      }
+      normalize_optional_app_fields(input_tree);
 
       auto &apps_node = file_tree["apps"];
       int index = input_tree["index"].get<int>();  // this will intentionally cause an exception if the provided value is the wrong type
@@ -1177,7 +1401,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SaveApp: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1231,7 +1455,7 @@ namespace confighttp {
       nlohmann::json new_apps = nlohmann::json::array();
       const int index = std::stoi(request->path_match[1]);
 
-      if (!check_app_index(response, request, index)) {
+      if (!check_app_index(response, index)) {
         return;
       }
 
@@ -1254,7 +1478,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "DeleteApp: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1331,7 +1555,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (nlohmann::json::exception &e) {
       BOOST_LOG(warning) << "Update Client: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1381,7 +1605,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "Unpair: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1413,6 +1637,33 @@ namespace confighttp {
   }
 
   /**
+   * @brief List detected audio sink identifiers and display names for the configuration page.
+   *
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * On success, `sinks` maps suggested `audio_sink` values to display names for detected devices.
+   * On Windows, the same device IDs are also valid for `virtual_sink`. Other values can still be entered manually.
+   * An empty map means no devices were detected. When discovery fails, `status` is false and `sinks` is omitted.
+   *
+   * @api_examples{/api/audio-sinks|:| GET|:| null}
+   */
+  void getAudioSinks(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+    const auto sinks = platf::audio_sinks();
+    nlohmann::json output_tree;
+    output_tree["status"] = sinks.has_value();
+    if (sinks) {
+      output_tree["sinks"] = *sinks;
+    }
+    send_response(response, output_tree);
+  }
+
+  /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1437,6 +1688,12 @@ namespace confighttp {
       output_tree[name] = std::move(value);
     }
 
+    // Prebuilt Web UI assets can be shared by packages with different update defaults.
+    output_tree["update_defaults"] = {
+      {"source", config::update_defaults::source},
+      {"check_command", config::update_defaults::check_command},
+      {"command", config::update_defaults::command}
+    };
     send_response(response, output_tree);
   }
 
@@ -1496,7 +1753,7 @@ namespace confighttp {
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
       for (const auto &[k, v] : input_tree.items()) {
-        if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
+        if (k == "update_defaults" || v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
           continue;
         }
 
@@ -1509,7 +1766,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SaveConfig: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1531,7 +1788,7 @@ namespace confighttp {
 
     try {
       const int index = std::stoi(request->path_match[1]);
-      if (!check_app_index(response, request, index)) {
+      if (!check_app_index(response, index)) {
         return;
       }
 
@@ -1554,7 +1811,7 @@ namespace confighttp {
       // Check if we got the default image path (means validation failed or no image configured)
       if (validated_path == DEFAULT_APP_IMAGE_PATH) {
         BOOST_LOG(debug) << "Application at index " << index << " does not have a valid cover image";
-        not_found(response, request, "Cover image not found");
+        not_found(response, "Cover image not found");
         return;
       }
 
@@ -1562,7 +1819,7 @@ namespace confighttp {
       std::ifstream in(validated_path, std::ios::binary);
       if (!in) {
         BOOST_LOG(warning) << "Unable to read cover image file: " << validated_path;
-        bad_request(response, request, "Unable to read cover image file");
+        bad_request(response, "Unable to read cover image file");
         return;
       }
 
@@ -1574,7 +1831,7 @@ namespace confighttp {
       response->write(SimpleWeb::StatusCode::success_ok, in, headers);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "GetCover: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1608,7 +1865,7 @@ namespace confighttp {
 
       std::string key = input_tree.value("key", "");
       if (key.empty()) {
-        bad_request(response, request, "Cover key is required");
+        bad_request(response, "Cover key is required");
         return;
       }
       std::string url = input_tree.value("url", "");
@@ -1619,11 +1876,11 @@ namespace confighttp {
       std::basic_string path = coverdir + http::url_escape(key) + ".png";
       if (!url.empty()) {
         if (http::url_get_host(url) != "images.igdb.com") {
-          bad_request(response, request, "Only images.igdb.com is allowed");
+          bad_request(response, "Only images.igdb.com is allowed");
           return;
         }
         if (!http::download_file(url, path)) {
-          bad_request(response, request, "Failed to download cover");
+          bad_request(response, "Failed to download cover");
           return;
         }
       } else {
@@ -1637,7 +1894,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "UploadCover: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1730,17 +1987,17 @@ namespace confighttp {
 
       if (!errors.empty()) {
         // join the errors array
-        std::string error = std::accumulate(errors.begin(), errors.end(), std::string(), [](const std::string &a, const std::string &b) {
+        std::string error_message = std::accumulate(errors.begin(), errors.end(), std::string(), [](const std::string &a, const std::string &b) {
           return a.empty() ? b : a + ", " + b;
         });
-        bad_request(response, request, error);
+        bad_request(response, error_message);
         return;
       }
 
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SavePassword: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1800,7 +2057,7 @@ namespace confighttp {
       const nlohmann::json input_tree = nlohmann::json::parse(ss);
       const std::string pairing_id = input_tree.value("pairing_id", "");
       if (!nvhttp::is_valid_pairing_id(pairing_id)) {
-        bad_request(response, request, "pairing_id must contain exactly 32 hexadecimal characters");
+        bad_request(response, "pairing_id must contain exactly 32 hexadecimal characters");
         return;
       }
 
@@ -1809,7 +2066,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (nlohmann::json::exception &e) {
       BOOST_LOG(warning) << "CancelPairing: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
@@ -1854,15 +2111,15 @@ namespace confighttp {
       const std::string pairing_id = input_tree.value("pairing_id", "");
       const std::string pin = input_tree.value("pin", "");
       if (!nvhttp::is_valid_pairing_id(pairing_id)) {
-        bad_request(response, request, "pairing_id must contain exactly 32 hexadecimal characters");
+        bad_request(response, "pairing_id must contain exactly 32 hexadecimal characters");
         return;
       }
       if (!nvhttp::is_valid_pairing_pin(pin)) {
-        bad_request(response, request, "PIN must contain exactly 4 numeric digits");
+        bad_request(response, "PIN must contain exactly 4 numeric digits");
         return;
       }
       if (!nvhttp::is_valid_pairing_name(name)) {
-        bad_request(response, request, "Client name must contain between 1 and 128 bytes");
+        bad_request(response, "Client name must contain between 1 and 128 bytes");
         return;
       }
 
@@ -1870,7 +2127,32 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SavePin: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
+    }
+  }
+
+  /**
+   * @brief List detected display selectors and their labels for the output_name setting.
+   *
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * Returns a `displays` object mapping each suggested `output_name` value to a label.
+   * An empty object means no outputs were detected. If a name cannot be encoded as JSON, `status` is false.
+   *
+   * @api_examples{/api/displays|:| GET|:| null}
+   */
+  void getDisplays(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+    try {
+      send_response(response, {{"status", true}, {"displays", display_device::output_options()}});
+    } catch (const nlohmann::json::type_error &e) {
+      BOOST_LOG(warning) << "Could not encode display names: "sv << e.what();
+      send_response(response, {{"status", false}});
     }
   }
 
@@ -1959,15 +2241,97 @@ namespace confighttp {
   }
 
   /**
-   * @brief Build libvirtualhid driver version and installation status.
+   * @brief Return permission status for the current host platform.
    *
-   * @return libvirtualhid driver status JSON.
+   * @api_examples{/api/permissions|:| GET|:| null}
+   */
+  void getPermissions(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    nlohmann::json output_tree;
+    output_tree["permissions"] = nlohmann::json::array();
+#ifdef SUNSHINE_TESTS
+    if (permission_status_override) {
+      output_tree["permissions"] = *permission_status_override;
+      send_response(response, output_tree);
+      return;
+    }
+#endif
+    for (const auto &permission : platf::get_permission_statuses()) {
+      output_tree["permissions"].push_back({
+        {"id", permission.id},
+        {"status", permission.status},
+        {"required", permission.required},
+        {"verifiable", permission.verifiable},
+        {"requestable", permission.requestable},
+      });
+    }
+    send_response(response, output_tree);
+  }
+
+#ifdef SUNSHINE_TESTS
+  void set_permission_statuses_for_testing(nlohmann::json permissions) {
+    permission_status_override = std::move(permissions);
+  }
+
+  void reset_permission_statuses_for_testing() {
+    permission_status_override.reset();
+  }
+#endif
+
+  /**
+   * @brief Start a native permission request or open its settings pane.
+   *
+   * @api_examples{/api/permissions/request|:| POST|:| {"id":"screen_recording"}}
+   */
+  void requestPermission(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+
+    try {
+      const auto input = nlohmann::json::parse(request->content.string());
+      if (!input.is_object() || !input.contains("id") || !input["id"].is_string()) {
+        bad_request(response, "A permission ID is required");
+        return;
+      }
+
+      const bool requested = platf::request_permission(input["id"].get<std::string>());
+      if (!requested) {
+        bad_request(response, "Unknown or unavailable permission");
+        return;
+      }
+      send_response(response, {{"status", true}});
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, "Invalid permission request");
+    }
+  }
+
+  /**
+   * @brief Build Virtual HID Broker version and installation status.
+   *
+   * @return Virtual HID Broker status JSON.
    */
   nlohmann::json get_virtualhid_driver_status() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
+  #ifdef _WIN32
     const auto version_str = read_libvirtualhid_driver_version();
+    const auto minimum_version = libvirtualhid_minimum_version;
+  #else
+    const auto version_str = read_libvirtualhid_broker_version();
+    const auto minimum_version = libvirtualhid_macos_minimum_version;
+  #endif
     const auto driver_detected = !version_str.empty();
-    auto output_tree = build_driver_status(driver_detected, version_str, libvirtualhid_minimum_version);
+    auto output_tree = build_driver_status(driver_detected, version_str, minimum_version);
     bool requires_installed_driver = true;
     std::string backend_name;
     std::string runtime_error_message;
@@ -1978,7 +2342,7 @@ namespace confighttp {
         const auto &capabilities = runtime->capabilities();
         backend_name = capabilities.backend_name;
         requires_installed_driver = capabilities.requires_installed_driver;
-        output_tree = build_driver_status(driver_detected || capabilities.supports_gamepad, version_str, libvirtualhid_minimum_version);
+        output_tree = build_driver_status(driver_detected || capabilities.supports_gamepad, version_str, minimum_version);
       }
     } catch (const std::bad_alloc &exception) {
       runtime_error_message = exception.what();
@@ -1991,7 +2355,7 @@ namespace confighttp {
     }
 #else
     auto output_tree = build_driver_status(false, "", libvirtualhid_minimum_version);
-    output_tree["error"] = "libvirtualhid driver status is only available on Windows";
+    output_tree["error"] = "Virtual HID Broker status is only available on Windows and macOS";
     output_tree["backend_name"] = "";
     output_tree["requires_installed_driver"] = false;
 #endif
@@ -2094,7 +2458,7 @@ namespace confighttp {
         auto license_key = input_tree.value("license_key", "");
         input_tree["license_key"] = "";
         if (license_key.empty()) {
-          bad_request(response, request, "License key is required");
+          bad_request(response, "License key is required");
           return;
         }
 
@@ -2105,14 +2469,14 @@ namespace confighttp {
       } else if (action == "deactivate") {
         result = lvh::deactivate_license();
       } else {
-        bad_request(response, request, "Unknown license action");
+        bad_request(response, "Unknown license action");
         return;
       }
 
 #ifdef _WIN32
       config::select_all_gamepad_drivers_if_licensed(result.license.licensed());
 #endif
-#if defined(_WIN32) && defined(SUNSHINE_TRAY) && SUNSHINE_TRAY >= 1
+#if (defined(_WIN32) || defined(__APPLE__)) && defined(SUNSHINE_TRAY) && SUNSHINE_TRAY >= 1
       system_tray::update_tray_virtualhid_license(result.license, false);
 #endif
 #ifdef _WIN32
@@ -2122,7 +2486,7 @@ namespace confighttp {
 #endif
       send_response(response, build_virtualhid_license_status(result));
     } catch (const nlohmann::json::exception &) {
-      bad_request(response, request, "Invalid license request");
+      bad_request(response, "Invalid license request");
     }
   }
 
@@ -2290,7 +2654,7 @@ namespace confighttp {
       }
 
       if (!fs::is_directory(dir_path, ec)) {
-        bad_request(response, request, "Path is not a directory");
+        bad_request(response, "Path is not a directory");
         return;
       }
 
@@ -2309,8 +2673,69 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (const fs::filesystem_error &e) {
       BOOST_LOG(warning) << "BrowseDirectory: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
+  }
+
+  void register_web_ui_routes(https_server_t &server) {
+    // Helper to create SPA entry handlers without repeating the signature
+    auto page_handler = [](bool require_auth = true, bool redirect_if_username = false) {
+      return [require_auth, redirect_if_username](const resp_https_t &response, const req_https_t &request) {
+        getPage(response, request, require_auth, redirect_if_username);
+      };
+    };
+
+    // Unsupported methods use the common HTTP handler signature and do not inspect the request.
+    const https_handler_t bad_request_handler = [](const resp_https_t &response, const req_https_t &) {
+      bad_request(response);
+    };
+    // error by default
+    server.default_resource["DELETE"] = bad_request_handler;
+    server.default_resource["PATCH"] = bad_request_handler;
+    server.default_resource["POST"] = bad_request_handler;
+    server.default_resource["PUT"] = bad_request_handler;
+    server.default_resource["GET"] = getFallbackPage;
+
+    // Public SPA routes with authentication behavior that differs from the default fallback
+    server.resource[web_ui_route("^/logout/?$")]["GET"] = page_handler(false);
+    server.resource[web_ui_route("^/welcome/?$")]["GET"] = page_handler(false, true);
+
+    // rest api
+    server.resource[web_ui_route("^/api/browse$")]["GET"] = browseDirectory;
+    server.resource[web_ui_route("^/api/apps$")]["GET"] = getApps;
+    server.resource[web_ui_route("^/api/apps$")]["POST"] = saveApp;
+    server.resource[web_ui_route("^/api/apps/([0-9]+)$")]["DELETE"] = deleteApp;
+    server.resource[web_ui_route("^/api/apps/close$")]["POST"] = closeApp;
+    server.resource[web_ui_route("^/api/clients/list$")]["GET"] = getClients;
+    server.resource[web_ui_route("^/api/clients/unpair$")]["POST"] = unpair;
+    server.resource[web_ui_route("^/api/clients/unpair-all$")]["POST"] = unpairAll;
+    server.resource[web_ui_route("^/api/clients/update$")]["POST"] = updateClient;
+    server.resource[web_ui_route("^/api/audio-sinks$")]["GET"] = getAudioSinks;
+    server.resource[web_ui_route("^/api/config$")]["GET"] = getConfig;
+    server.resource[web_ui_route("^/api/config$")]["POST"] = saveConfig;
+    server.resource[web_ui_route("^/api/configLocale$")]["GET"] = getLocale;
+    server.resource[web_ui_route("^/api/covers/([0-9]+)$")]["GET"] = getCover;
+    server.resource[web_ui_route("^/api/covers/upload$")]["POST"] = uploadCover;
+    server.resource[web_ui_route("^/api/csrf-token$")]["GET"] = getCSRFToken;
+    server.resource[web_ui_route("^/api/displays$")]["GET"] = getDisplays;
+    server.resource[web_ui_route("^/api/password$")]["POST"] = savePassword;
+    server.resource[web_ui_route("^/api/pin$")]["DELETE"] = cancelPairing;
+    server.resource[web_ui_route("^/api/pin$")]["GET"] = getPendingPairings;
+    server.resource[web_ui_route("^/api/pin$")]["POST"] = savePin;
+    server.resource[web_ui_route("^/api/logs$")]["GET"] = getLogs;
+    server.resource[web_ui_route("^/api/reset-display-device-persistence$")]["POST"] = resetDisplayDevicePersistence;
+    server.resource[web_ui_route("^/api/reset-portal-token$")]["POST"] = resetPortalToken;
+    server.resource[web_ui_route("^/api/restart$")]["POST"] = restart;
+    server.resource[web_ui_route("^/api/permissions$")]["GET"] = getPermissions;
+    server.resource[web_ui_route("^/api/permissions/request$")]["POST"] = requestPermission;
+    server.resource[web_ui_route("^/api/virtual-input/license$")]["GET"] = getVirtualInputLicense;
+    server.resource[web_ui_route("^/api/virtual-input/license$")]["POST"] = updateVirtualInputLicense;
+    server.resource[web_ui_route("^/api/virtual-input/status$")]["GET"] = getVirtualInputStatus;
+
+    // static/dynamic resources
+    server.resource[web_ui_route("^/images/sunshine.ico$")]["GET"] = getFaviconImage;
+    server.resource[web_ui_route("^/images/logo-sunshine-45.png$")]["GET"] = getSunshineLogoImage;
+    server.resource[web_ui_route("^/assets\\/.+$")]["GET"] = getAsset;
   }
 
   /**
@@ -2325,60 +2750,7 @@ namespace confighttp {
 
     https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
 
-    // Helper to create SPA entry handlers without repeating the signature
-    auto page_handler = [](bool require_auth = true, bool redirect_if_username = false) {
-      return [require_auth, redirect_if_username](const resp_https_t &response, const req_https_t &request) {
-        getPage(response, request, require_auth, redirect_if_username);
-      };
-    };
-
-    // Default resource handlers
-    const https_handler_t bad_request_handler = [](const resp_https_t &response, const req_https_t &request) {
-      bad_request(response, request);
-    };
-    // error by default
-    server.default_resource["DELETE"] = bad_request_handler;
-    server.default_resource["PATCH"] = bad_request_handler;
-    server.default_resource["POST"] = bad_request_handler;
-    server.default_resource["PUT"] = bad_request_handler;
-    server.default_resource["GET"] = getFallbackPage;
-
-    // Public SPA routes with authentication behavior that differs from the default fallback
-    server.resource["^/logout/?$"]["GET"] = page_handler(false);
-    server.resource["^/welcome/?$"]["GET"] = page_handler(false, true);
-
-    // rest api
-    server.resource["^/api/browse$"]["GET"] = browseDirectory;
-    server.resource["^/api/apps$"]["GET"] = getApps;
-    server.resource["^/api/apps$"]["POST"] = saveApp;
-    server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
-    server.resource["^/api/apps/close$"]["POST"] = closeApp;
-    server.resource["^/api/clients/list$"]["GET"] = getClients;
-    server.resource["^/api/clients/unpair$"]["POST"] = unpair;
-    server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
-    server.resource["^/api/clients/update$"]["POST"] = updateClient;
-    server.resource["^/api/config$"]["GET"] = getConfig;
-    server.resource["^/api/config$"]["POST"] = saveConfig;
-    server.resource["^/api/configLocale$"]["GET"] = getLocale;
-    server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
-    server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
-    server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
-    server.resource["^/api/password$"]["POST"] = savePassword;
-    server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
-    server.resource["^/api/pin$"]["GET"] = getPendingPairings;
-    server.resource["^/api/pin$"]["POST"] = savePin;
-    server.resource["^/api/logs$"]["GET"] = getLogs;
-    server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
-    server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
-    server.resource["^/api/restart$"]["POST"] = restart;
-    server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
-    server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
-    server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
-
-    // static/dynamic resources
-    server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
-    server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
-    server.resource["^/assets\\/.+$"]["GET"] = getAsset;
+    register_web_ui_routes(server);
 
     server.config.reuse_address = true;
     server.config.address = net::get_bind_address(address_family);
@@ -2386,10 +2758,10 @@ namespace confighttp {
 
     const auto display_addr = net::get_bind_address_url_host();
 
-    auto accept_and_run = [&](auto *server) {
+    auto accept_and_run = [&](auto *https_server) {
       try {
         platf::set_thread_name("confighttp::tcp");
-        server->start([&display_addr](const unsigned short port) {
+        https_server->start([&display_addr](const unsigned short port) {
           BOOST_LOG(info) << "Configuration UI available at [https://"sv << display_addr << ":" << port << "]";
         });
       } catch (boost::system::system_error &err) {

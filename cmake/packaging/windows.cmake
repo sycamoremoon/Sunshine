@@ -1,6 +1,13 @@
 # windows specific packaging
 install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
 
+if(SUNSHINE_ENABLE_WINUHID AND SUNSHINE_WINUHID_DLL)
+    install(FILES "${SUNSHINE_WINUHID_DLL}"
+            DESTINATION "."
+            RENAME "WinUHid.dll"
+            COMPONENT application)
+endif()
+
 # Hardening: include zlib1.dll (loaded via LoadLibrary() in openssl's libcrypto.a)
 install(FILES "${ZLIB}" DESTINATION "." COMPONENT application)
 
@@ -20,6 +27,7 @@ install(TARGETS sunshinesvc RUNTIME DESTINATION "tools" COMPONENT application)
 install(FILES
         "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-setup.ps1"
         "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-setup-process.ps1"
+        "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-update.ps1"
         DESTINATION "scripts"
         COMPONENT assets)
 install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/service/"

@@ -3,7 +3,7 @@
 The recommended method for running Sunshine is to use the [binaries](#binaries) included in the
 [latest release][latest-release], unless otherwise specified.
 
-[Pre-releases](https://github.com/LizardByte/Sunshine/releases) are also available. These should be considered beta,
+[Pre-releases](https://github.com/SunshineStream/Sunshine/releases) are also available. These should be considered beta,
 and release artifacts may be missing when merging changes on a faster cadence.
 
 ## Binaries
@@ -35,8 +35,8 @@ See [Docker](../DOCKER_README.md) for more information.
 
    | Architecture  | Package                                                                                                                                |
    |---------------|----------------------------------------------------------------------------------------------------------------------------------------|
-   | amd64/x86_64  | [Sunshine-FreeBSD-14.4-amd64.pkg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-FreeBSD-14.3-amd64.pkg)     |
-   | arm64/aarch64 | [Sunshine-FreeBSD-14.4-aarch64.pkg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-FreeBSD-14.3-aarch64.pkg) |
+   | amd64/x86_64  | [Sunshine-FreeBSD-14.4-amd64.pkg](https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-FreeBSD-14.3-amd64.pkg)     |
+   | arm64/aarch64 | [Sunshine-FreeBSD-14.4-aarch64.pkg](https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-FreeBSD-14.3-aarch64.pkg) |
 
 2. Open terminal and run the following command.
    ```sh
@@ -50,7 +50,7 @@ sudo pkg delete Sunshine
 
 ### Linux
 
-LizardByte publishes DEB and RPM packages to the
+LizardByte publishes APK, DEB, and RPM packages to the
 [stable Cloudsmith repository](https://cloudsmith.io/~lizardbyte/repos/stable/) for releases and the
 [beta Cloudsmith repository](https://cloudsmith.io/~lizardbyte/repos/beta/) for prereleases. The packages also remain
 available for manual download from each GitHub release.
@@ -68,37 +68,14 @@ CUDA is used for NVFBC capture and direct GPU-memory NVENC encoding.
 > Arch Linux package from LizardByte's [pacman-repo](https://github.com/LizardByte/pacman-repo) is already built with
 > CUDA support, so its users do not need to install the CUDA Toolkit.
 
-> [!NOTE]
-> See [CUDA GPUS](https://developer.nvidia.com/cuda-gpus) to cross-reference Compute Capability to your GPU.
-> The table below applies to packages provided by LizardByte.
+For official Linux packages built with CUDA 13, the CUDA paths require a GPU with compute capability 7.5 (Turing)
+or newer. [CUDA Toolkit 13 removed offline compilation support for Maxwell, Pascal, and Volta](https://docs.nvidia.com/cuda/cuda-features-archive/index.html).
+These GPUs can still have an NVENC hardware encoder, but that does not make the CUDA kernels in these packages
+compatible with them. Installing a different CUDA Toolkit alongside a prebuilt package does not change those kernels.
 
-<table>
-    <caption>CUDA Compatibility</caption>
-    <tr>
-        <th>CUDA Version</th>
-        <th>Min Driver</th>
-        <th>CUDA Compute Capabilities</th>
-        <th>Package</th>
-    </tr>
-    <tr>
-        <td rowspan="5">13.1.1</td>
-        <td rowspan="5">590.48.01</td>
-        <td rowspan="5">50;52;60;61;62;70;72;75;80;86;87;89;90;100;101;103;120;121</td>
-        <td>Sunshine_{version}_{arch}.AppImage</td>
-    </tr>
-    <tr>
-        <td>sunshine_{version}-1+{distro}{distro-version}_{arch}.deb</td>
-    </tr>
-    <tr>
-        <td>sunshine_{arch}.flatpak</td>
-    </tr>
-    <tr>
-        <td>Sunshine-{version}-1.{distro+version}.{arch}.rpm</td>
-    </tr>
-    <tr>
-        <td>sunshine.pkg.tar.zst</td>
-    </tr>
-</table>
+Use [NVIDIA's GPU list](https://developer.nvidia.com/cuda-gpus) to check your GPU's compute capability.
+Toolkit versions can vary by package. Use an NVIDIA driver compatible with the package's toolkit and your GPU;
+see [NVIDIA's CUDA compatibility guide](https://docs.nvidia.com/deploy/cuda-compatibility/).
 
 #### Alpine Linux
 
@@ -106,10 +83,43 @@ CUDA is used for NVFBC capture and direct GPU-memory NVENC encoding.
 > The Alpine package is dynamically linked against Alpine 3.24 libraries. CUDA and NVFBC capture are not available in
 > this package, but the other capture and encoding backends supported by the system remain enabled.
 
-##### Install
+##### Install from Cloudsmith
+
+Run these commands as root. First, install Bash and curl for the Cloudsmith setup script.
+
+```sh
+apk add --no-cache bash curl
+```
+
+Choose one repository and run its setup script once. Use `stable` for releases or `beta` for prereleases.
+The script adds the repository and its signing key, then refreshes the package index.
+
+@tabs_grouped{release-channel|:|
+  @tab{ Stable |:| ```sh
+    curl -1sLf 'https://dl.cloudsmith.io/public/lizardbyte/stable/cfg/setup/bash.alpine.sh' | bash
+    ```}
+  @tab{ Beta |:| ```sh
+    curl -1sLf 'https://dl.cloudsmith.io/public/lizardbyte/beta/cfg/setup/bash.alpine.sh' | bash
+    ```}
+}
+
+Install Sunshine from the selected repository.
+
+```sh
+apk add sunshine
+```
+
+To refresh the package index and upgrade Sunshine later, run this command as root.
+
+```sh
+apk upgrade --update-cache sunshine
+```
+
+##### Install from GitHub releases
 
 1. Download `sunshine_{version}_alpine{distro-version}_{arch}.apk` from the [latest release][latest-release].
-2. Install the package as root. Release APKs use a per-build signing key, so explicitly allow the downloaded package.
+2. Install the package as root. GitHub release APKs use a per-build signing key.
+   Use `--allow-untrusted` only for the APK you downloaded from the official release.
 
    ```sh
    apk add --allow-untrusted ./sunshine_{version}_alpine{distro-version}_{arch}.apk
@@ -129,13 +139,15 @@ apk del sunshine
 
 > [!NOTE]
 > The AppImage is built on Ubuntu 22.04, which requires `glibc 2.35` or newer and `libstdc++ 3.4.11` or newer.
+> It also requires the host's libva core and DRM libraries (`libva2` and `libva-drm2` on Debian/Ubuntu).
+> Install your GPU's VA-API driver to use VA-API encoding. Both libva libraries must come from the same system package version.
 
 ##### Install
 1. Download `Sunshine_{version}_{arch}.AppImage`
    into your home directory.
    ```bash
    cd ~
-   wget https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine_{version}_{arch}.AppImage
+   wget https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine_{version}_{arch}.AppImage
    ```
 2. Open terminal and run the following command.
    ```bash
@@ -172,7 +184,7 @@ pacman -S sunshine
 ##### Install PKGBUILD Archive
 Open terminal and run the following command.
 ```bash
-wget https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine.pkg.tar.gz
+wget https://github.com/SunshineStream/Sunshine/releases/latest/download/sunshine.pkg.tar.gz
 tar -xvf sunshine.pkg.tar.gz
 cd sunshine
 
@@ -192,15 +204,35 @@ pacman -R sunshine
 
 ##### Install from Cloudsmith
 
-Configure the `stable` repository for releases or the `beta` repository for prereleases. The setup script
-automatically selects the appropriate Debian or Ubuntu release.
+Choose `stable` for releases or `beta` for prereleases.
+The commands below use the Ubuntu or Debian base named in `/etc/os-release` when your distribution provides
+`UBUNTU_CODENAME` or `DEBIAN_CODENAME`. For example, Pop!_OS 22.04 uses Ubuntu Jammy and Linux Mint 22.3 uses
+Ubuntu Noble. Otherwise, Cloudsmith detects your distribution and release automatically.
 
 @tabs_grouped{release-channel|:|
   @tab{ Stable |:| ```bash
-    curl -1sLf 'https://dl.cloudsmith.io/public/lizardbyte/stable/cfg/setup/bash.deb.sh' | sudo -E bash
+    (
+        . /etc/os-release
+        set --
+        if [ -n "${UBUNTU_CODENAME:-}" ]; then
+            set -- distro=ubuntu codename="$UBUNTU_CODENAME"
+        elif [ -n "${DEBIAN_CODENAME:-}" ]; then
+            set -- distro=debian codename="$DEBIAN_CODENAME"
+        fi
+        curl -1sLf 'https://dl.cloudsmith.io/public/lizardbyte/stable/cfg/setup/bash.deb.sh' | sudo "$@" bash
+    )
     ```}
   @tab{ Beta |:| ```bash
-    curl -1sLf 'https://dl.cloudsmith.io/public/lizardbyte/beta/cfg/setup/bash.deb.sh' | sudo -E bash
+    (
+        . /etc/os-release
+        set --
+        if [ -n "${UBUNTU_CODENAME:-}" ]; then
+            set -- distro=ubuntu codename="$UBUNTU_CODENAME"
+        elif [ -n "${DEBIAN_CODENAME:-}" ]; then
+            set -- distro=debian codename="$DEBIAN_CODENAME"
+        fi
+        curl -1sLf 'https://dl.cloudsmith.io/public/lizardbyte/beta/cfg/setup/bash.deb.sh' | sudo "$@" bash
+    )
     ```}
 }
 
@@ -213,17 +245,42 @@ sudo apt install sunshine
 
 ##### Install from GitHub releases
 
-Download `sunshine_{version}-1+{distro}{distro-version}_{arch}.deb` and run the following command.
-```bash
-sudo apt install ./sunshine_{version}-1+{distro}{distro-version}_{arch}.deb
+On the host that will run Sunshine, print the filename suffix for your distribution and architecture.
+
+```sh
+(
+    . /etc/os-release
+    arch=$(dpkg --print-architecture)
+    case "$ID" in
+        ubuntu) echo "+ubuntu${VERSION_ID}_${arch}.deb" ;;
+        debian) echo "+debian${VERSION_CODENAME}_${arch}.deb" ;;
+        *) echo "Check which Debian or Ubuntu release your distribution is based on." ;;
+    esac
+)
 ```
 
-> [!NOTE]
-> The `{version}` is the Sunshine version. The `1+{distro}{distro-version}` suffix is the Debian package revision and
-> identifies the distro used to build it. The `{arch}` is the architecture of your operating system.
+From the [release assets][latest-release], download the `sunshine_` file that ends with the exact suffix shown.
+Ubuntu 26.04 on x86_64 needs `+ubuntu26.04_amd64.deb`. Debian packages use the release codename, for example
+`+debiantrixie_arm64.deb` for Debian 13 on ARM64.
 
-> [!TIP]
-> You can double-click the deb file to see details about the package and begin installation.
+Double-click the downloaded package to open it in your graphical installer, or run this command in the download
+directory, replacing `PACKAGE.deb` with the full filename.
+
+```sh
+sudo apt install ./PACKAGE.deb
+```
+
+##### Recover from a package for the wrong release
+
+If `dpkg` left Sunshine unconfigured because of unmet dependencies, check the filename first. For example, the
+Ubuntu 26.10 package requires `libssl4`, which Ubuntu 26.04 does not provide.
+
+Download the matching package for your host. Use its full filename in the command below. APT may list Sunshine
+as a downgrade when correcting the package revision. Review the proposed changes before confirming.
+
+```sh
+sudo apt --fix-broken install ./PACKAGE.deb
+```
 
 ##### Uninstall
 ```bash
@@ -362,6 +419,9 @@ udev rules stay synchronized with Sunshine:
 flatpak run --command=additional-install.sh dev.lizardbyte.app.Sunshine
 ```
 
+The script prompts for administrator authorization. If a step fails, resolve the
+reported error and rerun the command before starting Sunshine.
+
 ##### Run with NVFBC capture (X11 Only) or XDG Portal (Wayland Only)
 ```bash
 flatpak run dev.lizardbyte.app.Sunshine
@@ -400,19 +460,27 @@ brew uninstall sunshine
 ### macOS
 
 > [!IMPORTANT]
-> Sunshine on macOS is experimental. Gamepads do not work.
+> Virtual gamepads require the separately installed, licensed
+> [Virtual HID Broker](https://github.com/LizardByte/libvirtualhid/releases/latest).
+
+To use gamepads, download the macOS universal libvirtualhid DMG from the link above. Open it and run
+**Install libvirtualhid.command** to install Virtual HID Broker. In **System Settings > Privacy & Security >
+Device Control and Data Access**, add `/Applications/VirtualHIDBroker.app` and enable it. Restart the broker if
+you changed this permission with `sudo launchctl kickstart -k system/dev.lizardbyte.app.libvirtualhid`.
+Activate the machine license in Sunshine’s
+**Troubleshooting > Virtual HID Broker License** section. In **Configuration > Input**, turn on **Enable Gamepad Input**
+and choose the emulated gamepad. The Gamepad Backend setting can be set to **None** to disable gamepads without affecting
+keyboard or mouse input. Sunshine’s menu bar **Virtual HID Broker** submenu shows the license status and links
+for license management and downloads. Sunshine’s DMG does not contain the broker. Keyboard and mouse input use the
+standard macOS synthetic-input permission path.
 
 #### DMG
 
+The prebuilt DMG requires an Apple Silicon Mac with macOS 15.0 (Sequoia) or newer.
+
 ##### Install
 
-1. Download and install based on your architecture:
-
-   | Architecture          | Package                                                                                                                |
-   |-----------------------|------------------------------------------------------------------------------------------------------------------------|
-   | arm64 (Apple Silicon) | [Sunshine-macOS-arm64.dmg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-macOS-arm64.dmg)   |
-   | x86_64 (Intel)        | [Sunshine-macOS-x86_64.dmg](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-macOS-x86_64.dmg) |
-
+1. Download [Sunshine-macOS-arm64.dmg](https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-macOS-arm64.dmg).
 2. Open the downloaded `.dmg` file.
 3. Drag `Sunshine.app` into the `Applications` folder.
 4. Eject the disk image.
@@ -448,16 +516,13 @@ brew uninstall sunshine
 
 #### Installer (recommended)
 
+Download and run [Sunshine-Windows-installer.exe](https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-Windows-installer.exe).
+The WiX installer includes both AMD64 and ARM64 packages and automatically selects the one for your PC.
+You can run it offline.
+
 > [!CAUTION]
-> The msi installer is preferred moving forward. Before using a different type of installer, you should manually
-> uninstall the previous installation.
-
-1. Download and install based on your architecture:
-
-   | Architecture          | Installer                                                                                                                                    |
-   |-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
-   | AMD64/x64 (Intel/AMD) | [Sunshine-Windows-AMD64-installer.msi](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-installer.msi) |
-   | ARM64                 | [Sunshine-Windows-ARM64-installer.msi](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-ARM64-installer.msi) |
+> If you installed Sunshine with the legacy NSIS installer, uninstall it before switching to WiX.
+> If you already use the MSI, run the new installer directly to upgrade.
 
 > [!TIP]
 > Installer logs can be found in the following directory:
@@ -480,8 +545,8 @@ overflow menu. Different versions of Windows may provide slightly different step
 
    | Architecture          | Installer                                                                                                                          |
    |-----------------------|------------------------------------------------------------------------------------------------------------------------------------|
-   | AMD64/x64 (Intel/AMD) | [Sunshine-Windows-AMD64-lite.zip](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-lite.zip) |
-   | ARM64                 | [Sunshine-Windows-ARM64-lite.zip](https://github.com/LizardByte/Sunshine/releases/latest/download/Sunshine-Windows-ARM64lite.zip)  |
+   | AMD64/x64 (Intel/AMD) | [Sunshine-Windows-AMD64-lite.zip](https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-lite.zip) |
+   | ARM64                 | [Sunshine-Windows-ARM64-lite.zip](https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-Windows-ARM64lite.zip)  |
 
 2. Open command prompt as administrator
 3. Firewall rules
@@ -551,7 +616,26 @@ systemctl --user --now enable app-dev.lizardbyte.app.Sunshine
 > XDG Desktop Portal, but it is also aliased to "sunshine.service" for convenience.
 
 ### macOS
-The first time you start Sunshine, you will be asked to grant access to screen recording and your microphone.
+On first launch, Sunshine requests Screen Recording and keyboard and mouse control when those features are enabled.
+It also requests Microphone access if you configured a custom **Audio Sink**, and optional Notifications access when
+the system tray is enabled. Open **Troubleshooting > Permissions** in the Web UI to review these permissions or
+open their System Settings pages. Sunshine restarts once after missing required permissions are granted, including
+when a permission was removed and later restored.
+If macOS offers **Quit & Reopen** after you allow Screen Recording, choose it so the running process receives the new
+access. Sunshine exits its tray and server threads before macOS reopens it.
+
+On macOS 15 and newer, macOS requests Local Network access when Sunshine advertises itself with Bonjour. System Audio
+Recording access is requested once at startup with a brief audio tap, when the first stream captures audio if startup
+access was unavailable, or when you use its Web UI button. The button also opens Screen & System Audio Recording
+settings. macOS does not offer Sunshine a passive status check for Local Network
+or System Audio Recording, so the Web UI identifies them as permissions handled when used. The Local Network button
+opens **Privacy & Security**; choose **Local Network** there to manage app access.
+Sunshine uses libvirtualhid to send keyboard and mouse events through CoreGraphics. Virtual gamepads use the separately
+installed Virtual HID Broker described in the macOS gamepad setup above. Sunshine shows the broker's availability and
+license under **Troubleshooting > Virtual Input**.
+If a macOS privacy switch is enabled but Sunshine still reports access denied, remove that Sunshine entry and add the
+installed app again. Development builds should use a consistent Apple-issued signing identity so macOS can recognize
+the app across updates.
 
 Sunshine supports native system audio capture on macOS 14.0 (Sonoma) and newer via Apple’s Audio Tap API.
 To use it, simply leave the **Audio Sink** setting blank.
@@ -569,15 +653,15 @@ and enter its device name in the [audio_sink](configuration.md#audio_sink) field
 
 ### Windows
 Sunshine supports two virtual gamepad backends on Windows. You can install the
-[Virtual HID Driver](https://github.com/LizardByte/libvirtualhid/releases/latest) separately as an optional paid upgrade
-for a driver-backed Raw Input keyboard and mouse plus full virtual gamepad support. ViGEmBus remains available as a
-limited alternative for Xbox 360 and DualShock 4 gamepads, but it has reached end of life.
+[Virtual HID Broker](https://github.com/LizardByte/libvirtualhid/releases/latest) separately as an optional paid upgrade.
+Its Windows package includes a broker service and user-mode driver for a Raw Input keyboard and mouse plus full virtual
+gamepad support. ViGEmBus remains available as a limited alternative for Xbox 360 and DualShock 4 gamepads, but it has reached end of life.
 
-When Virtual HID Driver is used, Sunshine requires version `2026.914.1218.10` or newer.
+When Virtual HID Broker is used, Sunshine requires libvirtualhid version `2026.914.1218.10` or newer.
 
-Compared with the ViGEmBus fallback, Virtual HID Driver can create Xbox One, Xbox Series, DualSense, Nintendo Switch
+Compared with the ViGEmBus fallback, Virtual HID Broker can create Xbox One, Xbox Series, DualSense, Nintendo Switch
 Pro, and Generic gamepads in addition to Xbox 360 and DualShock 4. It can also expose controller-specific features such
-as motion, touchpads, LEDs, and adaptive triggers when supported. Virtual HID Driver is actively developed and
+as motion, touchpads, LEDs, and adaptive triggers when supported. Virtual HID Broker is actively developed and
 supported by the LizardByte team.
 
 With a compatible driver and active license, normal key transitions are exposed through a real HID keyboard so
@@ -589,15 +673,16 @@ Relative mouse movement, buttons, and scrolling are exposed as a real HID
 mouse so applications using Raw Input can receive them. Absolute mouse positioning continues to use Windows input
 injection. When the driver-backed mouse cannot be created, libvirtualhid retains its legacy SendInput fallback.
 
-The Virtual HID Driver requires an active paid machine license for driver-backed devices, including gamepads and the Raw
+The Virtual HID Broker requires an active paid machine license for driver-backed devices, including gamepads and the Raw
 Input keyboard and mouse. Sunshine shows the current license status and actions on the Web UI Troubleshooting page and
-in the **Virtual HID Driver** system tray submenu. In **Configuration > Input**, choose whether Sunshine may use **All
-Available Drivers**, only **Virtual HID Driver**, or only **ViGEmBus**. Sunshine continues to show the selection prompt
-until this setting is saved. If an active Virtual HID Driver license is already present, Sunshine selects **All Available
-Drivers** automatically. That policy prefers Virtual HID Driver. When its license is not valid, Sunshine falls back to
+in the **Virtual HID Broker** system tray submenu. In **Configuration > Input**, choose whether Sunshine may use **All
+Available Drivers**, only **Virtual HID Broker**, or only **ViGEmBus**. Sunshine continues to show the selection prompt
+until this setting is saved. If an active Virtual HID Broker license is already present, Sunshine selects **All Available
+Drivers** automatically. That policy prefers Virtual HID Broker. When its license is not valid, Sunshine falls back to
 ViGEmBus for Xbox 360 and DualShock 4 gamepads and to SendInput for keyboard and mouse. Selecting only **ViGEmBus**
-suppresses Virtual HID Driver startup notifications and limits the available emulated gamepads to Xbox 360 and
-DualShock 4. Sunshine recreates the shared keyboard and mouse after a successful license action, so switching between
+suppresses Virtual HID Broker startup notifications and limits the available emulated gamepads to Xbox 360 and
+DualShock 4. **None** disables all virtual gamepads and their startup notices without affecting keyboard or mouse
+input. Sunshine recreates the shared keyboard and mouse after a successful license action, so switching between
 the HID and SendInput paths does not require restarting Sunshine.
 
 After installing or updating virtual input drivers, it is recommended to restart your computer.
@@ -739,7 +824,7 @@ All shortcuts start with `Ctrl+Alt+Shift`, just like Moonlight.
 
 
 ### HDR Support
-Streaming HDR content is officially supported on Windows hosts and experimentally supported for Linux hosts.
+Streaming HDR content is officially supported on Windows hosts and experimentally supported for Linux and macOS hosts.
 
 * General HDR support information and requirements:
 
@@ -771,6 +856,12 @@ Additional information:
   @seealso{[Arch wiki on HDR Support for Linux](https://wiki.archlinux.org/title/HDR_monitor_support) and
   [Reddit Guide for HDR Support for AMD GPUs](https://www.reddit.com/r/linux_gaming/comments/10m2gyx/guide_alpha_test_hdr_on_linux)}
   }
+
+  @tab{ macOS |:|
+  - Experimental HDR streaming is supported on Apple Silicon Macs running macOS 15.0 or newer with ScreenCaptureKit and VideoToolbox HEVC Main10.
+  - Enable **High Dynamic Range** in macOS System Settings -> Displays for the streamed monitor (or HDR-capable dummy plug) and enable HDR in your Moonlight client settings.
+  - Sunshine automatically falls back to SDR if ScreenCaptureKit HDR capture cannot start on the active display configuration.
+  }
 }
 
 ### Tutorials and Guides
@@ -782,4 +873,4 @@ Guides are available [here](guides.md).
 Tutorials and Guides are community generated. Want to contribute? Reach out to us on our discord server.}
 
 
-[latest-release]: https://github.com/LizardByte/Sunshine/releases/latest
+[latest-release]: https://github.com/SunshineStream/Sunshine/releases/latest

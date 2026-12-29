@@ -5,10 +5,20 @@
 #pragma once
 
 // standard includes
+#include <memory>
 #include <string>
 #include <string_view>
 
-#ifdef _WIN32
+namespace updates {
+  struct result_t;
+}
+
+namespace safe {
+  template<class T>
+  class event_t;
+}
+
+#if defined(_WIN32) || defined(__APPLE__)
 namespace lvh {
   struct LicenseStatus;
 }
@@ -18,6 +28,12 @@ namespace lvh {
  * @brief Handles the system tray icon and notification system.
  */
 namespace system_tray {
+  /**
+   * @brief Display a release check result, deferring the latest notice until tray initialization.
+   * @param result Result from the update worker.
+   */
+  void show_update_result(const updates::result_t &result);
+
   /**
    * @brief Callback for opening the UI from the system tray.
    * @param item The tray menu item.
@@ -42,15 +58,15 @@ namespace system_tray {
    */
   void tray_donate_paypal_cb([[maybe_unused]] struct tray_menu *item);
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   /**
-   * @brief Callback for opening Virtual HID Driver license settings in the Web UI.
+   * @brief Callback for opening Virtual HID Broker license settings in the Web UI.
    * @param item The tray menu item.
    */
   void tray_virtualhid_license_cb([[maybe_unused]] struct tray_menu *item);
 
   /**
-   * @brief Callback for opening the latest Virtual HID Driver release.
+   * @brief Callback for opening the latest Virtual HID Broker release.
    * @param item The tray menu item.
    */
   void tray_virtualhid_download_cb([[maybe_unused]] struct tray_menu *item);
@@ -87,26 +103,39 @@ namespace system_tray {
   int process_tray_events();
 
   /**
+   * @brief Process tray events until exit and notify the application's workers.
+   *
+   * If tray initialization failed, wait for the application's shutdown event instead
+   * of stopping its workers. An initialized tray still requests shutdown when its loop exits.
+   *
+   * @param shutdown_event Event used to stop Sunshine's server threads.
+   */
+  void run_tray_until_exit(const std::shared_ptr<safe::event_t<bool>> &shutdown_event);
+
+  /**
    * @brief Exit the system tray.
    * @return 0 after exiting the system tray.
    */
   int end_tray();
 
   /**
-   * @brief Sets the tray icon in playing mode and spawns the appropriate notification
-   * @param app_name The started application name
+   * @brief Set the playing tray icon and name the current app in the notification and tooltip.
+   *
+   * @param app_name Name of the app whose stream started.
    */
   void update_tray_playing(std::string app_name);
 
   /**
-   * @brief Sets the tray icon in pausing mode (stream stopped but app running) and spawns the appropriate notification
-   * @param app_name The paused application name
+   * @brief Set the paused tray icon and name the current app in the notification and tooltip.
+   *
+   * @param app_name Name of the app that remains running after streaming pauses.
    */
   void update_tray_pausing(std::string app_name);
 
   /**
-   * @brief Sets the tray icon in stopped mode (app and stream stopped) and spawns the appropriate notification
-   * @param app_name The started application name
+   * @brief Restore the default tray icon and notify that the current app stopped.
+   *
+   * @param app_name Name of the app that stopped.
    */
   void update_tray_stopped(std::string app_name);
 
@@ -115,28 +144,28 @@ namespace system_tray {
    */
   void update_tray_require_pin();
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   /**
-   * @brief Update the Virtual HID Driver license submenu and optional notification.
+   * @brief Update the Virtual HID Broker license submenu and optional notification.
    *
    * @param license Latest machine license details.
-   * @param notify_if_unlicensed Whether to notify the user when the machine is not activated and ViGEmBus is not exclusively selected.
+   * @param notify_if_unlicensed Whether to notify the user when the broker needs a license.
    */
   void update_tray_virtualhid_license(const lvh::LicenseStatus &license, bool notify_if_unlicensed);
 
   /**
-   * @brief Query the Virtual HID Driver license and prepare the startup tray state.
+   * @brief Query the Virtual HID Broker license and prepare the startup tray state.
    */
   void prepare_tray_virtualhid_license();
 
   /**
-   * @brief Show an update notification for an unsupported Virtual HID Driver.
+   * @brief Show an update notification for an unsupported Virtual HID Broker.
    *
-   * Existing notifications are preserved while the driver choice is unset, when ViGEmBus is exclusively selected,
-   * or when the driver is absent or supported.
+   * Preserve existing notifications when the controller switch is off, the selected backend does not
+   * use the broker, or the broker is absent or supported.
    *
-   * @param installed Whether the driver is installed.
-   * @param version Installed driver version.
+   * @param installed Whether the broker is installed.
+   * @param version Installed broker version.
    * @param version_compatible Whether Sunshine supports the installed version.
    * @param supported_versions User-visible supported version range.
    */
@@ -148,7 +177,7 @@ namespace system_tray {
   );
 
   /**
-   * @brief Query the Virtual HID Driver version and prepare its startup notification.
+   * @brief Query the Virtual HID Broker version and prepare its startup notification.
    */
   void prepare_tray_virtualhid_driver();
 #endif

@@ -38,14 +38,26 @@ add_definitions(-DMINIUPNP_STATICLIB)
 add_subdirectory(tools)  # todo - this is temporary, only tools for Windows are needed, for now
 
 # nvidia
-include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvapi")
+CPMAddPackage(NAME nvapi DOWNLOAD_ONLY YES)
+include_directories(SYSTEM "${nvapi_SOURCE_DIR}")
 file(GLOB NVPREFS_FILES CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/third-party/nvapi/*.h"
+        "${nvapi_SOURCE_DIR}/*.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.h")
 
 # vigem
-include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include")
+CPMAddPackage(NAME vigemclient DOWNLOAD_ONLY YES)
+include_directories(SYSTEM "${vigemclient_SOURCE_DIR}/include")
+
+# Optional WinUHid keyboard and relative mouse backend. The public ABI header is
+# vendored, while WinUHid.dll is loaded at runtime so the driver and library can
+# remain an optional deployment component.
+if(SUNSHINE_ENABLE_WINUHID)
+    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_ENABLE_WINUHID=1)
+    include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party")
+else()
+    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_ENABLE_WINUHID=0)
+endif()
 
 # sunshine icon
 if(NOT DEFINED SUNSHINE_ICON_PATH)
@@ -75,12 +87,18 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
-        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/src/ViGEmClient.cpp"
-        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Client.h"
-        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Common.h"
-        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Util.h"
-        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/km/BusShared.h"
+        "${vigemclient_SOURCE_DIR}/src/ViGEmClient.cpp"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/Client.h"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/Common.h"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/Util.h"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/km/BusShared.h"
         ${NVPREFS_FILES})
+
+if(SUNSHINE_ENABLE_WINUHID)
+    list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/platform/windows/winuhid_input.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/windows/winuhid_input.cpp")
+endif()
 
 set(OPENSSL_LIBRARIES
         libssl.a

@@ -18,6 +18,9 @@
 #include <string_view>
 #include <utility>
 
+// lib includes
+#include <lizardbyte/common/env.h>
+
 // local includes
 #include "src/config.h"
 #include "src/logging.h"
@@ -59,6 +62,8 @@ namespace platf::virtualhid {
       std::string_view name;  ///< Sunshine config value.
       lvh::GamepadProfileKind kind;  ///< libvirtualhid profile kind.
       lvh::DeviceProfile (*profile)();  ///< Profile factory.
+      std::uint8_t family = LI_CTYPE_UNKNOWN;  ///< Legacy family compatible with this profile.
+      gamepad_model_t model = gamepad_model_t::unspecified;  ///< Negotiated model matched by this profile.
     };
 
     /**
@@ -66,18 +71,93 @@ namespace platf::virtualhid {
      */
     constexpr std::array gamepad_profiles {
       gamepad_profile_t {"generic", lvh::GamepadProfileKind::generic, lvh::profiles::generic_gamepad},
-      gamepad_profile_t {"x360", lvh::GamepadProfileKind::xbox_360, lvh::profiles::xbox_360},
-      gamepad_profile_t {"xone", lvh::GamepadProfileKind::xbox_one, lvh::profiles::xbox_one},
-      gamepad_profile_t {"xseries", lvh::GamepadProfileKind::xbox_series, lvh::profiles::xbox_series},
-      gamepad_profile_t {"ds4", lvh::GamepadProfileKind::dualshock4, lvh::profiles::dualshock4},
-      gamepad_profile_t {"ds5", lvh::GamepadProfileKind::dualsense, lvh::profiles::dualsense},
-      gamepad_profile_t {"switch", lvh::GamepadProfileKind::switch_pro, lvh::profiles::switch_pro},
+      gamepad_profile_t {"x360", lvh::GamepadProfileKind::xbox_360, lvh::profiles::xbox_360, LI_CTYPE_XBOX, gamepad_model_t::xbox_360},
+      gamepad_profile_t {"xone", lvh::GamepadProfileKind::xbox_one, lvh::profiles::xbox_one, LI_CTYPE_XBOX, gamepad_model_t::xbox_one},
+      gamepad_profile_t {"xseries", lvh::GamepadProfileKind::xbox_series, lvh::profiles::xbox_series, LI_CTYPE_XBOX, gamepad_model_t::xbox_series},
+      gamepad_profile_t {"ds4", lvh::GamepadProfileKind::dualshock4, lvh::profiles::dualshock4, LI_CTYPE_PS, gamepad_model_t::dualshock4},
+      gamepad_profile_t {"ds5", lvh::GamepadProfileKind::dualsense, lvh::profiles::dualsense, LI_CTYPE_PS, gamepad_model_t::dualsense},
+      gamepad_profile_t {"switch", lvh::GamepadProfileKind::switch_pro, lvh::profiles::switch_pro, LI_CTYPE_NINTENDO, gamepad_model_t::switch_pro},
     };
 
     void log_failure(std::string_view operation, const lvh::OperationStatus &status) {
       if (!status.ok()) {
         BOOST_LOG(warning) << operation << ": "sv << status.message();
       }
+    }
+
+    /**
+     * @brief Forward one libvirtualhid diagnostic to Sunshine's logger.
+     *
+     * @param level libvirtualhid diagnostic severity.
+     * @param message Diagnostic message.
+     */
+    void log_virtualhid_message(lvh::LogLevel level, const std::string &message) {
+      switch (level) {
+        case lvh::LogLevel::debug:
+          BOOST_LOG(debug) << "[libvirtualhid] "sv << message;
+          break;
+        case lvh::LogLevel::info:
+          BOOST_LOG(info) << "[libvirtualhid] "sv << message;
+          break;
+        case lvh::LogLevel::warning:
+          BOOST_LOG(warning) << "[libvirtualhid] "sv << message;
+          break;
+        case lvh::LogLevel::error:
+          BOOST_LOG(error) << "[libvirtualhid] "sv << message;
+          break;
+      }
+    }
+
+    /**
+     * @brief Scope a libvirtualhid profile name to the target seat.
+     *
+     * @param profile Profile whose advertised device name is updated.
+     */
+    void apply_target_seat(lvh::DeviceProfile &profile) {
+      profile.name = device_name_for_seat(profile.name, target_seat());
+    }
+
+    /**
+     * @brief Compare two pointer viewports.
+     *
+     * @param left First viewport.
+     * @param right Second viewport.
+     * @return `true` when every bound matches.
+     */
+    bool pointer_viewports_equal(const lvh::PointerViewport &left, const lvh::PointerViewport &right) {
+      return left.offset_x == right.offset_x &&
+             left.offset_y == right.offset_y &&
+             left.width == right.width &&
+             left.height == right.height;
+    }
+
+    /**
+     * @brief Convert Sunshine absolute-input geometry to libvirtualhid bounds.
+     *
+     * @param touch_port Sunshine desktop and display geometry.
+     * @return Full virtual-desktop bounds followed by the streamed viewport.
+     */
+    std::pair<lvh::PointerViewport, lvh::PointerViewport> pointer_viewports(const touch_port_t &touch_port) {
+      const lvh::PointerViewport desktop {
+        .offset_x = touch_port.env_offset_x,
+        .offset_y = touch_port.env_offset_y,
+        .width = touch_port.width,
+        .height = touch_port.height,
+      };
+
+      if (touch_port.logical_width <= 0 || touch_port.logical_height <= 0) {
+        return {desktop, desktop};
+      }
+
+      return {
+        desktop,
+        {
+          .offset_x = touch_port.offset_x,
+          .offset_y = touch_port.offset_y,
+          .width = touch_port.logical_width,
+          .height = touch_port.logical_height,
+        },
+      };
     }
 
     float normalize_axis(std::int16_t value) {
@@ -114,36 +194,6 @@ namespace platf::virtualhid {
       }
 
       return gamepad_profiles[3];  // Xbox Series.
-    }
-
-    const gamepad_profile_t &profile_for_metadata(const gamepad_arrival_t &metadata) {
-      if (config::input.gamepad != "auto"sv) {
-        return profile_for_name(config::input.gamepad);
-      }
-
-      if (metadata.type == LI_CTYPE_PS) {
-        BOOST_LOG(info) << "Gamepad will be DualSense controller (auto-selected by client-reported type)"sv;
-        return profile_for_name("ds5"sv);
-      }
-      if (metadata.type == LI_CTYPE_NINTENDO) {
-        BOOST_LOG(info) << "Gamepad will be Nintendo Switch Pro controller (auto-selected by client-reported type)"sv;
-        return profile_for_name("switch"sv);
-      }
-      if (metadata.type == LI_CTYPE_XBOX) {
-        BOOST_LOG(info) << "Gamepad will be Xbox Series controller (auto-selected by client-reported type)"sv;
-        return profile_for_name("xseries"sv);
-      }
-      if (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
-        BOOST_LOG(info) << "Gamepad will be DualSense controller (auto-selected by motion sensor presence)"sv;
-        return profile_for_name("ds5"sv);
-      }
-      if (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
-        BOOST_LOG(info) << "Gamepad will be DualSense controller (auto-selected by touchpad presence)"sv;
-        return profile_for_name("ds5"sv);
-      }
-
-      BOOST_LOG(info) << "Gamepad will be Xbox Series controller (default)"sv;
-      return profile_for_name("xseries"sv);
     }
 
     std::string random_private_mac() {
@@ -301,13 +351,15 @@ namespace platf::virtualhid {
         .offset_y = touch_port.offset_y,
         .width = touch_port.width,
         .height = touch_port.height,
+        .output_name = touch_port.output_name,
       };
     }
 
-    lvh::KeyboardEvent keyboard_event(std::uint16_t modcode, bool release, std::uint8_t flags) {
+    lvh::KeyboardEvent keyboard_event(std::uint16_t modcode, bool release, std::uint8_t flags, bool extended) {
       lvh::KeyboardEvent event {
         .key_code = modcode,
         .pressed = !release,
+        .extended = extended,
       };
 
 #ifdef _WIN32
@@ -444,27 +496,62 @@ namespace platf::virtualhid {
   }  // namespace
 
   input_context_t::input_context_t():
-      input_context_t {lvh::BackendKind::platform_default} {}
+      input_context_t {lvh::BackendKind::platform_default, true} {}
 
   input_context_t::input_context_t(lvh::BackendKind backend):
-      runtime {create_runtime(backend)} {
+      input_context_t {backend, true} {}
+
+  input_context_t::input_context_t(lvh::BackendKind backend, const bool create_keyboard_mouse):
+      runtime {create_runtime(backend)},
+      create_keyboard_mouse_ {create_keyboard_mouse} {
     if (!runtime) {
       BOOST_LOG(warning) << "Unable to create libvirtualhid runtime"sv;
       return;
     }
 
-    refresh_keyboard();
-    refresh_mouse();
+  }
+
+  void input_context_t::enable_keyboard_mouse() {
+    if (create_keyboard_mouse_) {
+      return;
+    }
+
+    create_keyboard_mouse_ = true;
+    if (active_streams != 0) {
+      refresh_keyboard();
+      refresh_mouse();
+    }
+  }
+
+  void input_context_t::start_stream() {
+    ++active_streams;
+    if (active_streams == 1 && create_keyboard_mouse_) {
+      refresh_keyboard();
+      refresh_mouse();
+    }
+  }
+
+  void input_context_t::stop_stream() {
+    if (active_streams == 0) {
+      return;
+    }
+
+    --active_streams;
+    if (active_streams == 0 && create_keyboard_mouse_) {
+      keyboard.reset();
+      mouse.reset();
+    }
   }
 
   void input_context_t::refresh_keyboard() {
     keyboard.reset();
-    if (!runtime || !runtime->capabilities().supports_keyboard) {
+    if (!create_keyboard_mouse_ || active_streams == 0 || !config::input.keyboard || !runtime || !runtime->capabilities().supports_keyboard) {
       return;
     }
 
     lvh::CreateKeyboardOptions options;
     options.profile = lvh::profiles::keyboard();
+    apply_target_seat(options.profile);
     options.stable_id = "sunshine-keyboard";
     auto created = runtime->create_keyboard(options);
     if (created) {
@@ -475,20 +562,38 @@ namespace platf::virtualhid {
   }
 
   void input_context_t::refresh_mouse() {
+    refresh_mouse({}, {});
+  }
+
+  void input_context_t::refresh_mouse(const lvh::PointerViewport &desktop, const lvh::PointerViewport &viewport) {
     mouse.reset();
-    if (!runtime || !runtime->capabilities().supports_mouse) {
+    mouse_desktop = desktop;
+    mouse_viewport = viewport;
+    if (!create_keyboard_mouse_ || active_streams == 0 || !config::input.mouse || !runtime || !runtime->capabilities().supports_mouse) {
       return;
     }
 
     lvh::CreateMouseOptions options;
     options.profile = lvh::profiles::mouse();
+    apply_target_seat(options.profile);
     options.stable_id = "sunshine-mouse";
+    options.desktop = desktop;
+    options.viewport = viewport;
     auto created = runtime->create_mouse(options);
     if (created) {
       mouse = std::move(created.mouse);
     } else {
       log_failure("create libvirtualhid mouse"sv, created.status);
     }
+  }
+
+  void input_context_t::update_mouse_viewport(const touch_port_t &touch_port) {
+    const auto [desktop, viewport] = pointer_viewports(touch_port);
+    if (mouse && pointer_viewports_equal(mouse_desktop, desktop) && pointer_viewports_equal(mouse_viewport, viewport)) {
+      return;
+    }
+
+    refresh_mouse(desktop, viewport);
   }
 
   client_context_t::client_context_t(input_context_t &input):
@@ -501,6 +606,7 @@ namespace platf::virtualhid {
     if (capabilities.supports_touchscreen) {
       lvh::CreateTouchscreenOptions options;
       options.profile = lvh::profiles::touchscreen();
+      apply_target_seat(options.profile);
       options.stable_id = "sunshine-touchscreen";
       auto created = global->runtime->create_touchscreen(options);
       if (created) {
@@ -512,6 +618,7 @@ namespace platf::virtualhid {
     if (capabilities.supports_pen_tablet) {
       lvh::CreatePenTabletOptions options;
       options.profile = lvh::profiles::pen_tablet();
+      apply_target_seat(options.profile);
       options.stable_id = "sunshine-pen-tablet";
       auto created = global->runtime->create_pen_tablet(options);
       if (created) {
@@ -525,6 +632,7 @@ namespace platf::virtualhid {
   std::unique_ptr<lvh::Runtime> create_runtime(lvh::BackendKind backend) {
     lvh::RuntimeOptions options;
     options.backend = backend;
+    options.log_callback = log_virtualhid_message;
     return lvh::Runtime::create(options);
   }
 
@@ -542,14 +650,15 @@ namespace platf::virtualhid {
   std::vector<supported_gamepad_t> supported_gamepads(
     lvh::Runtime *runtime,
     const bool fallback_vigem_available,
-    const bool virtualhid_licensed
+    const bool virtualhid_licensed,
+    const bool require_license
   ) {
     if (!runtime) {
       return static_supported_gamepads();
     }
 
     const auto &capabilities = runtime->capabilities();
-    const auto license_valid = !capabilities.requires_installed_driver || virtualhid_licensed;
+    const auto license_valid = (!capabilities.requires_installed_driver && !require_license) || virtualhid_licensed;
     const auto libvirtualhid_available = capabilities.supports_gamepad && license_valid;
     std::string reason;
     if (!capabilities.supports_gamepad) {
@@ -582,8 +691,41 @@ namespace platf::virtualhid {
     const std::string_view gamepad_driver,
     const bool virtualhid_licensed
   ) {
-    return gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS && capabilities.supports_gamepad &&
+    return gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS && gamepad_driver != config::GAMEPAD_DRIVER_NONE && capabilities.supports_gamepad &&
            (!capabilities.requires_installed_driver || virtualhid_licensed);
+  }
+
+  std::string_view select_gamepad_profile(
+    const gamepad_arrival_t &metadata,
+    std::string_view configured_gamepad,
+    bool motion_as_ds4,
+    bool touchpad_as_ds4
+  ) {
+    if (configured_gamepad != "auto"sv) {
+      return profile_for_name(configured_gamepad).name;
+    }
+
+    const auto match = std::ranges::find_if(gamepad_profiles, [&metadata](const gamepad_profile_t &profile) {
+      return metadata.model != gamepad_model_t::unspecified && metadata.model == profile.model && metadata.type == profile.family;
+    });
+    if (match != gamepad_profiles.end()) {
+      return match->name;
+    }
+
+    switch (metadata.type) {
+      case LI_CTYPE_PS:
+        return "ds5"sv;
+      case LI_CTYPE_NINTENDO:
+        return "switch"sv;
+      case LI_CTYPE_XBOX:
+        return "xseries"sv;
+      default:
+        break;
+    }
+    if ((motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) || (touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD))) {
+      return "ds5"sv;
+    }
+    return "xseries"sv;
   }
 
   bool should_try_vigembus_fallback(
@@ -591,7 +733,7 @@ namespace platf::virtualhid {
     const bool virtualhid_selected,
     const std::string_view gamepad_driver
   ) {
-    if (gamepad_driver == config::GAMEPAD_DRIVER_VIRTUALHID) {
+    if (gamepad_driver == config::GAMEPAD_DRIVER_VIRTUALHID || gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       return false;
     }
     if (gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS || !virtualhid_selected) {
@@ -611,19 +753,31 @@ namespace platf::virtualhid {
       return -1;
     }
 
-    const auto &selection = profile_for_metadata(metadata);
-    auto profile = selection.profile();
-    profile.name = std::format("Sunshine {}", profile.name);
-    if (config::input.gamepad != "auto"sv) {
-      BOOST_LOG(info) << "Gamepad "sv << id.globalIndex << " will be "sv << profile.name << " (manual selection)"sv;
-    } else {
-      BOOST_LOG(info) << "Gamepad "sv << id.globalIndex << " will be "sv << profile.name;
-    }
+    const auto select_profile = [](const gamepad_arrival_t &arrival) {
+      return select_gamepad_profile(arrival, config::input.gamepad, config::input.motion_as_ds4, config::input.touchpad_as_ds4);
+    };
+    const auto create_profile = [&](std::string_view selection) {
+      auto profile = profile_for_name(selection).profile();
+      profile.name = std::format("Sunshine {}", profile.name);
+      apply_target_seat(profile);
+      BOOST_LOG(info) << "Gamepad "sv << id.globalIndex << " will be "sv << profile.name
+                      << (config::input.gamepad == "auto"sv ? ""sv : " (manual selection)"sv);
 
-    lvh::CreateGamepadOptions options;
-    options.profile = profile;
-    options.metadata = gamepad_metadata(id, metadata, profile);
-    auto created = lvh::GamepadStateAdapter::create(*context.runtime, options);
+      lvh::CreateGamepadOptions options;
+      options.profile = profile;
+      options.metadata = gamepad_metadata(id, metadata, profile);
+      return lvh::GamepadStateAdapter::create(*context.runtime, options);
+    };
+    const auto selected = select_profile(metadata);
+    auto created = create_profile(selected);
+    if (!created && metadata.model != gamepad_model_t::unspecified && config::input.gamepad == "auto"sv) {
+      auto family_metadata = metadata;
+      family_metadata.model = gamepad_model_t::unspecified;
+      if (const auto fallback = select_profile(family_metadata); fallback != selected) {
+        log_failure("create matched libvirtualhid gamepad, retrying with family profile"sv, created.status);
+        created = create_profile(fallback);
+      }
+    }
     if (!created) {
       log_failure("create libvirtualhid gamepad"sv, created.status);
       return -1;
@@ -799,18 +953,34 @@ namespace platf::virtualhid {
     }
   }
 
-  void abs_mouse(input_context_t &context, const touch_port_t &touch_port, float x, float y) {
-    if (context.mouse) {
-      log_failure(
-        "submit libvirtualhid absolute mouse movement"sv,
-        context.mouse->move_absolute(
-          static_cast<std::int32_t>(std::lround(x)),
-          static_cast<std::int32_t>(std::lround(y)),
-          touch_port.width,
-          touch_port.height
-        )
-      );
+  void move_mouse(input_context_t &context, const touch_port_t &touch_port, int delta_x, int delta_y) {
+    if (!context.mouse) {
+      return;
     }
+
+    context.update_mouse_viewport(touch_port);
+    move_mouse(context, delta_x, delta_y);
+  }
+
+  void abs_mouse(input_context_t &context, const touch_port_t &touch_port, float x, float y) {
+    if (!context.mouse) {
+      return;
+    }
+
+    context.update_mouse_viewport(touch_port);
+    if (!context.mouse) {
+      return;
+    }
+
+    log_failure(
+      "submit libvirtualhid absolute mouse movement"sv,
+      context.mouse->move_absolute(
+        x - static_cast<float>(context.mouse_viewport.offset_x),
+        y - static_cast<float>(context.mouse_viewport.offset_y),
+        context.mouse_viewport.width,
+        context.mouse_viewport.height
+      )
+    );
   }
 
   void button_mouse(input_context_t &context, int button, bool release) {
@@ -836,15 +1006,23 @@ namespace platf::virtualhid {
     }
   }
 
-  void keyboard_update(input_context_t &context, std::uint16_t modcode, bool release, std::uint8_t flags) {
+  void keyboard_update(input_context_t &context, std::uint16_t modcode, bool release, std::uint8_t flags, bool extended) {
     if (context.keyboard) {
-      log_failure("submit libvirtualhid keyboard input"sv, context.keyboard->submit(keyboard_event(modcode, release, flags)));
+      log_failure("submit libvirtualhid keyboard input"sv, context.keyboard->submit(keyboard_event(modcode, release, flags, extended)));
     }
   }
 
   void unicode(input_context_t &context, const char *utf8, int size) {
     if (context.keyboard && utf8 && size > 0) {
       log_failure("submit libvirtualhid text input"sv, context.keyboard->type_text({.text = std::string {utf8, static_cast<std::size_t>(size)}}));
+    }
+  }
+
+  void client_context_t::cancel_pointers(const touch_port_t &touch_port) {
+    cancel_all_touches(*this);
+    const bool pen_active = pen && pen->submit_count() > 0 && pen->last_submitted_tool().transition == lvh::PointerTransition::update;
+    if (pen_active || !pressed_pen_buttons.empty()) {
+      pen_update(*this, touch_port, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
     }
   }
 
@@ -992,6 +1170,18 @@ namespace platf::virtualhid {
     return support.supports_touchpad || support.supports_motion;
   }
 
+  std::string target_seat() {
+    return lizardbyte::common::get_env("XDG_SEAT");
+  }
+
+  std::string device_name_for_seat(std::string_view base_name, std::string_view seat) {
+    if (seat.empty() || seat == "seat0"sv) {
+      return std::string {base_name};
+    }
+
+    return std::format("{} ({})", base_name, seat);
+  }
+
 }  // namespace platf::virtualhid
 
 namespace platf {
@@ -1023,8 +1213,13 @@ namespace platf {
 
   }  // namespace
 
+  /**
+   * @brief Create the libvirtualhid backend with explicit input-handle ownership.
+   *
+   * @return Owning handle for the global virtual input backend.
+   */
   input_t input() {
-    return {new input_raw_t {}};
+    return input_t {new input_raw_t {}};
   }
 
   std::unique_ptr<client_input_t> allocate_client_input_context(input_t &input) {
@@ -1044,8 +1239,19 @@ namespace platf {
   }
 #endif
 
+#ifndef _WIN32
+  void refresh_keyboard_mouse(input_t &input) {
+    auto &context = virtualhid::get_input_context(input);
+    context.refresh_keyboard();
+    context.refresh_mouse();
+  }
+
   void move_mouse(input_t &input, int deltaX, int deltaY) {
     virtualhid::move_mouse(virtualhid::get_input_context(input), deltaX, deltaY);
+  }
+
+  void move_mouse(input_t &input, const touch_port_t &touch_port, int deltaX, int deltaY) {
+    virtualhid::move_mouse(virtualhid::get_input_context(input), touch_port, deltaX, deltaY);
   }
 
   void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
@@ -1064,13 +1270,14 @@ namespace platf {
     virtualhid::hscroll(virtualhid::get_input_context(input), high_res_distance);
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
-    virtualhid::keyboard_update(virtualhid::get_input_context(input), modcode, release, flags);
+  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, bool extended) {
+    virtualhid::keyboard_update(virtualhid::get_input_context(input), modcode, release, flags, extended);
   }
 
   void unicode(input_t &input, const char *utf8, int size) {
     virtualhid::unicode(virtualhid::get_input_context(input), utf8, size);
   }
+#endif
 
   void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
     virtualhid::touch_update(virtualhid::get_client_context(input), touch_port, touch);

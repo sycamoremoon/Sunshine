@@ -14,10 +14,16 @@
 #endif
 
 // platform includes
+#include <array>
 #include <Windows.h>
 
 // standard includes
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -26,12 +32,16 @@
 #include <ViGEm/Client.h>
 
 // local includes
+#include "input.h"
 #include "misc.h"
 #include "src/config.h"
 #include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/virtualhid_input.h"
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+  #include "winuhid_input.h"
+#endif
 
 namespace platf {
   using namespace std::literals;
@@ -39,11 +49,11 @@ namespace platf {
   /**
    * @brief ViGEm client pointer released with `vigem_free`.
    */
-  using client_t = util::safe_ptr<_VIGEM_CLIENT_T, vigem_free>;
+  using client_t = util::safe_ptr<_VIGEM_CLIENT_T, &vigem_free>;
   /**
    * @brief ViGEm target pointer released with `vigem_target_free`.
    */
-  using target_t = util::safe_ptr<_VIGEM_TARGET_T, vigem_target_free>;
+  using target_t = util::safe_ptr<_VIGEM_TARGET_T, &vigem_target_free>;
 
   /**
    * @brief Handle Xbox 360 virtual gamepad notification events.
@@ -105,7 +115,7 @@ namespace platf {
 
     // Map from pointer ID to pointer index
     std::map<uint32_t, uint8_t> pointer_id_map;  ///< Pointer ID map.
-    uint8_t available_pointers;  ///< Available pointers.
+    std::byte available_pointers;  ///< Byte mask of available DualShock 4 touch slots.
 
     uint8_t client_relative_index;  ///< Client relative index.
 
@@ -254,13 +264,13 @@ namespace platf {
     int init() {
       // Probe ViGEm during startup to see if we can successfully attach gamepads. This will allow us to
       // immediately display the error message in the web UI even before the user tries to stream.
-      client_t client {vigem_alloc()};
-      VIGEM_ERROR status = vigem_connect(client.get());
+      client_t probe_client {vigem_alloc()};
+      VIGEM_ERROR status = vigem_connect(probe_client.get());
       if (!VIGEM_SUCCESS(status)) {
         BOOST_LOG(warning) << "ViGEmBus is not installed or running, so its limited Xbox 360 and DualShock 4 gamepad support is unavailable"sv;
         return -1;
       } else {
-        vigem_disconnect(client.get());
+        vigem_disconnect(probe_client.get());
       }
 
       gamepads.resize(MAX_GAMEPADS);
@@ -313,7 +323,7 @@ namespace platf {
         feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_GYRO, 100));
 
         // We support pointer index 0 and 1
-        gamepad.available_pointers = 0x3;
+        gamepad.available_pointers = std::byte {0x3};
       }
 
       auto status = vigem_target_add(client.get(), gamepad.gp.get());
@@ -391,8 +401,8 @@ namespace platf {
 
       // Disconnect from ViGEm if we just removed the last gamepad
       bool disconnect = true;
-      for (auto &gamepad : gamepads) {
-        if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
+      for (auto &attached_gamepad : gamepads) {
+        if (attached_gamepad.gp && vigem_target_is_attached(attached_gamepad.gp.get())) {
           disconnect = false;
           break;
         }
@@ -416,11 +426,9 @@ namespace platf {
 
         if (gamepad.gp.get() == target) {
           // Convert from 8-bit to 16-bit values
-          uint16_t normalizedLargeMotor = largeMotor << 8;
-          uint16_t normalizedSmallMotor = smallMotor << 8;
-
+          const auto normalizedLargeMotor = vigem::scale_rumble(largeMotor);
           // Don't resend duplicate rumble data
-          if (normalizedSmallMotor != gamepad.last_rumble.data.rumble.highfreq || normalizedLargeMotor != gamepad.last_rumble.data.rumble.lowfreq) {
+          if (const auto normalizedSmallMotor = vigem::scale_rumble(smallMotor); normalizedSmallMotor != gamepad.last_rumble.data.rumble.highfreq || normalizedLargeMotor != gamepad.last_rumble.data.rumble.lowfreq) {
             // We have to use the client-relative index when communicating back to the client
             gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(
               gamepad.client_relative_index,
@@ -488,7 +496,7 @@ namespace platf {
     std::uint8_t largeMotor,
     std::uint8_t smallMotor,
     std::uint8_t /* led_number */,
-    void *userdata
+    void *userdata  // NOSONAR(cpp:S5008): ViGEm notification callbacks require a void pointer for user data.
   ) {
     BOOST_LOG(debug)
       << "largeMotor: "sv << (int) largeMotor << std::endl
@@ -503,7 +511,7 @@ namespace platf {
     std::uint8_t largeMotor,
     std::uint8_t smallMotor,
     DS4_LIGHTBAR_COLOR led_color,
-    void *userdata
+    void *userdata  // NOSONAR(cpp:S5008): ViGEm notification callbacks require a void pointer for user data.
   ) {
     BOOST_LOG(debug)
       << "largeMotor: "sv << (int) largeMotor << std::endl
@@ -520,9 +528,207 @@ namespace platf {
    * @brief Global virtual input device handles shared by clients.
    */
   struct input_raw_t {
-    virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
+    /**
+     * @brief Construct the Windows input context and select the keyboard/mouse policy.
+     *
+     * Gamepad and touch/pen devices continue to use the libvirtualhid runtime,
+     * while keyboard and mouse devices are selected independently.
+     */
+    input_raw_t();
+
+    virtualhid::input_context_t virtualhid;  ///< libvirtualhid runtime and gamepad/touch context.
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    std::unique_ptr<winuhid::input_t> winuhid;  ///< Optional WinUHid keyboard/mouse devices.
+#endif
+    enum class keyboard_mouse_backend_e {
+      virtualhid_backend,
+      winuhid_backend,
+      sendinput_backend,
+    };
+    keyboard_mouse_backend_e keyboard_mouse_backend;  ///< Active keyboard/mouse policy.
     std::unique_ptr<vigem_t> vigem;  ///< ViGEm fallback context.
   };
+
+  namespace {
+    /**
+     * @brief Return whether the libvirtualhid keyboard and mouse should be created eagerly.
+     *
+     * WinUHid and SendInput do not need libvirtualhid's shared keyboard/mouse
+     * devices. The runtime itself is still constructed for gamepad/touch support.
+     */
+    bool create_virtualhid_keyboard_mouse() {
+      using namespace config;
+      if (config::input.keyboard_mouse_driver == KEYBOARD_MOUSE_DRIVER_VIRTUALHID || config::input.keyboard_mouse_driver == KEYBOARD_MOUSE_DRIVER_SENDINPUT) {
+        return config::input.keyboard_mouse_driver == KEYBOARD_MOUSE_DRIVER_VIRTUALHID;
+      }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+      return false;
+#else
+      return true;
+#endif
+    }
+
+    /**
+     * @brief Submit one Windows SendInput keyboard event.
+     */
+    void sendinput_keyboard(const std::uint16_t key_code, const bool release, const bool extended) {
+      INPUT event {};
+      event.type = INPUT_KEYBOARD;
+      event.ki.wVk = static_cast<WORD>(key_code);
+      event.ki.dwFlags = release ? KEYEVENTF_KEYUP : 0;
+      if (key_code == VK_INSERT || key_code == VK_DELETE || key_code == VK_HOME || key_code == VK_END ||
+          key_code == VK_PRIOR || key_code == VK_NEXT || key_code == VK_LEFT || key_code == VK_RIGHT ||
+          key_code == VK_UP || key_code == VK_DOWN || key_code == VK_DIVIDE || key_code == VK_NUMLOCK ||
+          key_code == VK_RCONTROL || key_code == VK_RMENU) {
+        event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+      }
+      if (extended) {
+        event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+      }
+      if (SendInput(1, &event, sizeof(event)) != 1) {
+        BOOST_LOG(warning) << "Windows SendInput keyboard submission failed: " << GetLastError();
+      }
+    }
+
+    /**
+     * @brief Submit one relative Windows SendInput mouse event.
+     */
+    void sendinput_mouse_move(const int delta_x, const int delta_y) {
+      INPUT event {};
+      event.type = INPUT_MOUSE;
+      event.mi.dx = delta_x;
+      event.mi.dy = delta_y;
+      event.mi.dwFlags = MOUSEEVENTF_MOVE;
+      SendInput(1, &event, sizeof(event));
+    }
+
+    void sendinput_mouse_button(const int button, const bool release) {
+      INPUT event {};
+      event.type = INPUT_MOUSE;
+      switch (button) {
+        case BUTTON_LEFT:
+          event.mi.dwFlags = release ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_LEFTDOWN;
+          break;
+        case BUTTON_RIGHT:
+          event.mi.dwFlags = release ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_RIGHTDOWN;
+          break;
+        case BUTTON_MIDDLE:
+          event.mi.dwFlags = release ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_MIDDLEDOWN;
+          break;
+        case BUTTON_X1:
+          event.mi.dwFlags = release ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+          event.mi.mouseData = XBUTTON1;
+          break;
+        case BUTTON_X2:
+          event.mi.dwFlags = release ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+          event.mi.mouseData = XBUTTON2;
+          break;
+        default:
+          return;
+      }
+      SendInput(1, &event, sizeof(event));
+    }
+
+    void sendinput_mouse_wheel(const int distance, const bool horizontal) {
+      INPUT event {};
+      event.type = INPUT_MOUSE;
+      event.mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+      event.mi.mouseData = static_cast<DWORD>(distance);
+      SendInput(1, &event, sizeof(event));
+    }
+
+    void sendinput_absolute_mouse(const touch_port_t &touch_port, const float x, const float y) {
+      const auto screen_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+      const auto screen_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+      const auto screen_width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
+      const auto screen_height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
+      const auto pixel_x = static_cast<float>(touch_port.offset_x) + x;
+      const auto pixel_y = static_cast<float>(touch_port.offset_y) + y;
+      INPUT event {};
+      event.type = INPUT_MOUSE;
+      event.mi.dx = static_cast<LONG>(std::clamp((pixel_x - screen_left) / static_cast<float>(screen_width) * 65535.0F, 0.0F, 65535.0F));
+      event.mi.dy = static_cast<LONG>(std::clamp((pixel_y - screen_top) / static_cast<float>(screen_height) * 65535.0F, 0.0F, 65535.0F));
+      event.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+      SendInput(1, &event, sizeof(event));
+    }
+
+    void sendinput_unicode(const char *utf8, const int size) {
+      if (!utf8 || size <= 0) {
+        return;
+      }
+      const auto required = MultiByteToWideChar(CP_UTF8, 0, utf8, size, nullptr, 0);
+      if (required <= 0) {
+        return;
+      }
+      std::wstring text(static_cast<std::size_t>(required), L'\0');
+      if (MultiByteToWideChar(CP_UTF8, 0, utf8, size, text.data(), required) <= 0) {
+        return;
+      }
+      std::vector<INPUT> events;
+      events.reserve(text.size() * 2);
+      for (const auto character : text) {
+        INPUT down {};
+        down.type = INPUT_KEYBOARD;
+        down.ki.wScan = character;
+        down.ki.dwFlags = KEYEVENTF_UNICODE;
+        events.push_back(down);
+        INPUT up = down;
+        up.ki.dwFlags |= KEYEVENTF_KEYUP;
+        events.push_back(up);
+      }
+      SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
+    }
+  }  // namespace
+
+  input_raw_t::input_raw_t():
+      virtualhid {lvh::BackendKind::platform_default, create_virtualhid_keyboard_mouse()},
+      keyboard_mouse_backend {input_raw_t::keyboard_mouse_backend_e::virtualhid_backend} {
+    using namespace config;
+    const auto &requested = config::input.keyboard_mouse_driver;
+
+    if (requested == KEYBOARD_MOUSE_DRIVER_SENDINPUT) {
+      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput_backend;
+      BOOST_LOG(info) << "Windows SendInput keyboard/mouse backend selected"sv;
+      return;
+    }
+    if (requested == KEYBOARD_MOUSE_DRIVER_VIRTUALHID) {
+      keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid_backend;
+      BOOST_LOG(info) << "libvirtualhid keyboard/mouse backend selected"sv;
+      return;
+    }
+
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (requested == KEYBOARD_MOUSE_DRIVER_AUTO || requested == KEYBOARD_MOUSE_DRIVER_WINUHID) {
+      winuhid = std::make_unique<winuhid::input_t>();
+      if (winuhid->init()) {
+        keyboard_mouse_backend = keyboard_mouse_backend_e::winuhid_backend;
+        BOOST_LOG(info) << "WinUHid keyboard/mouse backend active"sv;
+        return;
+      }
+      if (requested == KEYBOARD_MOUSE_DRIVER_AUTO) {
+        BOOST_LOG(warning) << "WinUHid keyboard/mouse initialization failed; falling back to the current libvirtualhid keyboard/mouse backend"sv;
+        virtualhid.enable_keyboard_mouse();
+        keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid_backend;
+        return;
+      }
+      BOOST_LOG(warning) << "WinUHid keyboard/mouse initialization failed; falling back to Windows SendInput"sv;
+      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput_backend;
+      return;
+    }
+#else
+    if (requested == KEYBOARD_MOUSE_DRIVER_WINUHID) {
+      BOOST_LOG(warning) << "WinUHid backend was requested but SUNSHINE_ENABLE_WINUHID is disabled; falling back to Windows SendInput"sv;
+      keyboard_mouse_backend = keyboard_mouse_backend_e::sendinput_backend;
+      return;
+    }
+#endif
+
+    if (!virtualhid.keyboard || !virtualhid.mouse) {
+      virtualhid.refresh_keyboard();
+      virtualhid.refresh_mouse();
+    }
+    keyboard_mouse_backend = keyboard_mouse_backend_e::virtualhid_backend;
+  }
 
   /**
    * @brief Check whether the libvirtualhid runtime should receive gamepad allocations.
@@ -621,6 +827,157 @@ namespace platf {
 
   virtualhid::input_context_t &virtualhid::get_input_context(input_t &input) {
     return input->virtualhid;
+  }
+
+  void refresh_keyboard_mouse(input_t &input) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
+      raw->winuhid->release_all();
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      raw->virtualhid.refresh_keyboard();
+      raw->virtualhid.refresh_mouse();
+    }
+  }
+
+  void move_mouse(input_t &input, const int deltaX, const int deltaY) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
+      raw->winuhid->move_mouse(deltaX, deltaY);
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::move_mouse(raw->virtualhid, deltaX, deltaY);
+    } else {
+      sendinput_mouse_move(deltaX, deltaY);
+    }
+  }
+
+  void move_mouse(input_t &input, const touch_port_t &touch_port, const int deltaX, const int deltaY) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
+      raw->winuhid->move_mouse(deltaX, deltaY);
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::move_mouse(raw->virtualhid, touch_port, deltaX, deltaY);
+    } else {
+      sendinput_mouse_move(deltaX, deltaY);
+    }
+  }
+
+  void abs_mouse(input_t &input, const touch_port_t &touch_port, const float x, const float y) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::abs_mouse(raw->virtualhid, touch_port, x, y);
+    } else {
+      // WinUHid deliberately exposes only relative mouse input. Absolute
+      // pointer events retain the Windows injection path.
+      sendinput_absolute_mouse(touch_port, x, y);
+    }
+  }
+
+  void button_mouse(input_t &input, const int button, const bool release) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
+      raw->winuhid->button_mouse(button, release);
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::button_mouse(raw->virtualhid, button, release);
+    } else {
+      sendinput_mouse_button(button, release);
+    }
+  }
+
+  void scroll(input_t &input, const int distance) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
+      raw->winuhid->scroll(distance);
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::scroll(raw->virtualhid, distance);
+    } else {
+      sendinput_mouse_wheel(distance, false);
+    }
+  }
+
+  void hscroll(input_t &input, const int distance) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid) {
+      raw->winuhid->hscroll(distance);
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::hscroll(raw->virtualhid, distance);
+    } else {
+      sendinput_mouse_wheel(distance, true);
+    }
+  }
+
+  void keyboard_update(input_t &input, const std::uint16_t key_code, const bool release, const std::uint8_t flags, const bool extended) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+#if defined(SUNSHINE_ENABLE_WINUHID) && SUNSHINE_ENABLE_WINUHID
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::winuhid_backend && raw->winuhid && raw->winuhid->keyboard_update(key_code, release, flags, extended)) {
+      return;
+    }
+#endif
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::keyboard_update(raw->virtualhid, key_code, release, flags, extended);
+    } else {
+      sendinput_keyboard(key_code, release, extended);
+    }
+  }
+
+  void unicode(input_t &input, const char *utf8, const int size) {
+    auto *raw = input.get();
+    if (!raw) {
+      return;
+    }
+    if (raw->keyboard_mouse_backend == input_raw_t::keyboard_mouse_backend_e::virtualhid_backend) {
+      virtualhid::unicode(raw->virtualhid, utf8, size);
+    } else {
+      // Unicode text is intentionally not synthesized as HID usages.
+      sendinput_unicode(utf8, size);
+    }
   }
 
   std::optional<util::point_t> get_mouse_loc(input_t & /*input*/) {
@@ -831,8 +1188,7 @@ namespace platf {
   }
 
   static DS4_DPAD_DIRECTIONS ds4_dpad(const gamepad_state_t &gamepad_state) {
-    auto flags = gamepad_state.buttonFlags;
-    if (flags & DPAD_UP) {
+    if (auto flags = gamepad_state.buttonFlags; flags & DPAD_UP) {
       if (flags & DPAD_RIGHT) {
         return DS4_BUTTON_DPAD_NORTHEAST;
       } else if (flags & DPAD_LEFT) {
@@ -1038,6 +1394,146 @@ namespace platf {
     }
   }
 
+  std::uint16_t vigem::scale_rumble(std::uint8_t strength) {
+    return strength * 256;
+  }
+
+  bool vigem::update_touch(DS4_REPORT_EX &ds4_report, std::map<std::uint32_t, std::uint8_t> &pointer_id_map, std::byte &available_pointers, const gamepad_touch_t &touch) {
+    auto &report = ds4_report.Report;
+
+    uint8_t pointerIndex {};
+    if (touch.eventType == LI_TOUCH_EVENT_DOWN) {
+      if ((available_pointers & std::byte {0x1}) != std::byte {0}) {
+        // Reserve pointer index 0 for this touch
+        pointer_id_map[touch.pointerId] = pointerIndex = 0;
+        available_pointers &= ~(std::byte {1} << pointerIndex);
+
+        // Set pointer 0 down
+        report.sCurrentTouch.bIsUpTrackingNum1 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum1} & ~std::byte {0x80});
+        report.sCurrentTouch.bIsUpTrackingNum1++;
+      } else if ((available_pointers & std::byte {0x2}) != std::byte {0}) {
+        // Reserve pointer index 1 for this touch
+        pointer_id_map[touch.pointerId] = pointerIndex = 1;
+        available_pointers &= ~(std::byte {1} << pointerIndex);
+
+        // Set pointer 1 down
+        report.sCurrentTouch.bIsUpTrackingNum2 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum2} & ~std::byte {0x80});
+        report.sCurrentTouch.bIsUpTrackingNum2++;
+      } else {
+        BOOST_LOG(warning) << "No more free pointer indices! Did the client miss an touch up event?"sv;
+        return false;
+      }
+    } else if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      // Raise both pointers
+      report.sCurrentTouch.bIsUpTrackingNum1 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum1} | std::byte {0x80});
+      report.sCurrentTouch.bIsUpTrackingNum2 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum2} | std::byte {0x80});
+
+      // Remove all pointer index mappings
+      pointer_id_map.clear();
+
+      // All pointers are now available
+      available_pointers = std::byte {0x3};
+    } else {
+      auto i = pointer_id_map.find(touch.pointerId);
+      if (i == pointer_id_map.end()) {
+        BOOST_LOG(warning) << "Pointer ID not found! Did the client miss a touch down event?"sv;
+        return false;
+      }
+
+      pointerIndex = (*i).second;
+
+      if (touch.eventType == LI_TOUCH_EVENT_UP || touch.eventType == LI_TOUCH_EVENT_CANCEL) {
+        // Remove the pointer index mapping
+        pointer_id_map.erase(i);
+
+        // Set pointer up
+        if (pointerIndex == 0) {
+          report.sCurrentTouch.bIsUpTrackingNum1 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum1} | std::byte {0x80});
+        } else {
+          report.sCurrentTouch.bIsUpTrackingNum2 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum2} | std::byte {0x80});
+        }
+
+        // Free the pointer index
+        available_pointers |= (std::byte {1} << pointerIndex);
+      } else if (touch.eventType != LI_TOUCH_EVENT_MOVE) {
+        BOOST_LOG(warning) << "Unsupported touch event for gamepad: "sv << (uint32_t) touch.eventType;
+        return false;
+      }
+    }
+
+    // Touchpad is 1920x943 according to ViGEm
+    uint16_t x = touch.x * 1920;
+    uint16_t y = touch.y * 943;
+    std::array<std::byte, 3> touchData = {
+      static_cast<std::byte>(x & 0xFF),  // Low 8 bits of X
+      static_cast<std::byte>((x >> 8 & 0x0F) | (y & 0x0F) << 4),  // High 4 bits of X and low 4 bits of Y
+      static_cast<std::byte>(y >> 4 & 0xFF)  // High 8 bits of Y
+    };
+
+    report.sCurrentTouch.bPacketCounter++;
+    if (touch.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
+      if (pointerIndex == 0) {
+        memcpy(report.sCurrentTouch.bTouchData1, touchData.data(), touchData.size());
+      } else {
+        memcpy(report.sCurrentTouch.bTouchData2, touchData.data(), touchData.size());
+      }
+    }
+
+    return true;
+  }
+
+  void vigem::update_battery(DS4_REPORT_EX &ds4_report, const gamepad_battery_t &battery) {
+    // For details on the report format of these battery level fields, see:
+    // https://github.com/torvalds/linux/blob/946c6b59c56dc6e7d8364a8959cb36bf6d10bc37/drivers/hid/hid-playstation.c#L2305-L2314
+
+    auto &report = ds4_report.Report;
+    auto battery_status = std::byte {report.bBatteryLvlSpecial};
+
+    // Update the battery state if it is known
+    switch (battery.state) {
+      case LI_BATTERY_STATE_CHARGING:
+      case LI_BATTERY_STATE_DISCHARGING:
+        if (battery.state == LI_BATTERY_STATE_CHARGING) {
+          battery_status |= std::byte {0x10};  // Connected via USB
+        } else {
+          battery_status &= ~std::byte {0x10};  // Not connected via USB
+        }
+
+        // If there was a special battery status set before, clear that and
+        // initialize the battery level to 50%. It will be overwritten below
+        // if the actual percentage is known.
+        if ((battery_status & std::byte {0xF}) > std::byte {0xA}) {
+          battery_status = (battery_status & ~std::byte {0xF}) | std::byte {0x5};
+        }
+        break;
+
+      case LI_BATTERY_STATE_FULL:
+        battery_status = std::byte {0x1B};  // USB + Battery Full
+        report.bBatteryLvl = 0xFF;
+        break;
+
+      case LI_BATTERY_STATE_NOT_PRESENT:
+      case LI_BATTERY_STATE_NOT_CHARGING:
+        battery_status = std::byte {0x1F};  // USB + Charging Error
+        break;
+
+      default:
+        break;
+    }
+
+    // Update the battery level if it is known
+    if (battery.percentage != LI_BATTERY_PERCENTAGE_UNKNOWN) {
+      report.bBatteryLvl = battery.percentage * 255 / 100;
+
+      // Don't overwrite low nibble if there's a special status there (see above)
+      if ((battery_status & std::byte {0x10}) != std::byte {0} && (battery_status & std::byte {0xF}) <= std::byte {0xA}) {
+        battery_status = (battery_status & ~std::byte {0xF}) | static_cast<std::byte>((battery.percentage + 5) / 10);
+      }
+    }
+
+    report.bBatteryLvlSpecial = std::to_integer<uint8_t>(battery_status);
+  }
+
   /**
    * @brief Sends a gamepad touch event to the OS.
    * @param input The global input context.
@@ -1067,87 +1563,9 @@ namespace platf {
       return;
     }
 
-    auto &report = gamepad.report.ds4.Report;
-
-    uint8_t pointerIndex;
-    if (touch.eventType == LI_TOUCH_EVENT_DOWN) {
-      if (gamepad.available_pointers & 0x1) {
-        // Reserve pointer index 0 for this touch
-        gamepad.pointer_id_map[touch.pointerId] = pointerIndex = 0;
-        gamepad.available_pointers &= ~(1 << pointerIndex);
-
-        // Set pointer 0 down
-        report.sCurrentTouch.bIsUpTrackingNum1 &= ~0x80;
-        report.sCurrentTouch.bIsUpTrackingNum1++;
-      } else if (gamepad.available_pointers & 0x2) {
-        // Reserve pointer index 1 for this touch
-        gamepad.pointer_id_map[touch.pointerId] = pointerIndex = 1;
-        gamepad.available_pointers &= ~(1 << pointerIndex);
-
-        // Set pointer 1 down
-        report.sCurrentTouch.bIsUpTrackingNum2 &= ~0x80;
-        report.sCurrentTouch.bIsUpTrackingNum2++;
-      } else {
-        BOOST_LOG(warning) << "No more free pointer indices! Did the client miss an touch up event?"sv;
-        return;
-      }
-    } else if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      // Raise both pointers
-      report.sCurrentTouch.bIsUpTrackingNum1 |= 0x80;
-      report.sCurrentTouch.bIsUpTrackingNum2 |= 0x80;
-
-      // Remove all pointer index mappings
-      gamepad.pointer_id_map.clear();
-
-      // All pointers are now available
-      gamepad.available_pointers = 0x3;
-    } else {
-      auto i = gamepad.pointer_id_map.find(touch.pointerId);
-      if (i == gamepad.pointer_id_map.end()) {
-        BOOST_LOG(warning) << "Pointer ID not found! Did the client miss a touch down event?"sv;
-        return;
-      }
-
-      pointerIndex = (*i).second;
-
-      if (touch.eventType == LI_TOUCH_EVENT_UP || touch.eventType == LI_TOUCH_EVENT_CANCEL) {
-        // Remove the pointer index mapping
-        gamepad.pointer_id_map.erase(i);
-
-        // Set pointer up
-        if (pointerIndex == 0) {
-          report.sCurrentTouch.bIsUpTrackingNum1 |= 0x80;
-        } else {
-          report.sCurrentTouch.bIsUpTrackingNum2 |= 0x80;
-        }
-
-        // Free the pointer index
-        gamepad.available_pointers |= (1 << pointerIndex);
-      } else if (touch.eventType != LI_TOUCH_EVENT_MOVE) {
-        BOOST_LOG(warning) << "Unsupported touch event for gamepad: "sv << (uint32_t) touch.eventType;
-        return;
-      }
+    if (vigem::update_touch(gamepad.report.ds4, gamepad.pointer_id_map, gamepad.available_pointers, touch)) {
+      ds4_update_ts_and_send(vigem, touch.id.globalIndex);
     }
-
-    // Touchpad is 1920x943 according to ViGEm
-    uint16_t x = touch.x * 1920;
-    uint16_t y = touch.y * 943;
-    uint8_t touchData[] = {
-      (uint8_t) (x & 0xFF),  // Low 8 bits of X
-      (uint8_t) ((x >> 8 & 0x0F) | (y & 0x0F) << 4),  // High 4 bits of X and low 4 bits of Y
-      (uint8_t) (y >> 4 & 0xFF)  // High 8 bits of Y
-    };
-
-    report.sCurrentTouch.bPacketCounter++;
-    if (touch.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
-      if (pointerIndex == 0) {
-        memcpy(report.sCurrentTouch.bTouchData1, touchData, sizeof(touchData));
-      } else {
-        memcpy(report.sCurrentTouch.bTouchData2, touchData, sizeof(touchData));
-      }
-    }
-
-    ds4_update_ts_and_send(vigem, touch.id.globalIndex);
   }
 
   /**
@@ -1212,53 +1630,7 @@ namespace platf {
       return;
     }
 
-    // For details on the report format of these battery level fields, see:
-    // https://github.com/torvalds/linux/blob/946c6b59c56dc6e7d8364a8959cb36bf6d10bc37/drivers/hid/hid-playstation.c#L2305-L2314
-
-    auto &report = gamepad.report.ds4.Report;
-
-    // Update the battery state if it is known
-    switch (battery.state) {
-      case LI_BATTERY_STATE_CHARGING:
-      case LI_BATTERY_STATE_DISCHARGING:
-        if (battery.state == LI_BATTERY_STATE_CHARGING) {
-          report.bBatteryLvlSpecial |= 0x10;  // Connected via USB
-        } else {
-          report.bBatteryLvlSpecial &= ~0x10;  // Not connected via USB
-        }
-
-        // If there was a special battery status set before, clear that and
-        // initialize the battery level to 50%. It will be overwritten below
-        // if the actual percentage is known.
-        if ((report.bBatteryLvlSpecial & 0xF) > 0xA) {
-          report.bBatteryLvlSpecial = (report.bBatteryLvlSpecial & ~0xF) | 0x5;
-        }
-        break;
-
-      case LI_BATTERY_STATE_FULL:
-        report.bBatteryLvlSpecial = 0x1B;  // USB + Battery Full
-        report.bBatteryLvl = 0xFF;
-        break;
-
-      case LI_BATTERY_STATE_NOT_PRESENT:
-      case LI_BATTERY_STATE_NOT_CHARGING:
-        report.bBatteryLvlSpecial = 0x1F;  // USB + Charging Error
-        break;
-
-      default:
-        break;
-    }
-
-    // Update the battery level if it is known
-    if (battery.percentage != LI_BATTERY_PERCENTAGE_UNKNOWN) {
-      report.bBatteryLvl = battery.percentage * 255 / 100;
-
-      // Don't overwrite low nibble if there's a special status there (see above)
-      if ((report.bBatteryLvlSpecial & 0x10) && (report.bBatteryLvlSpecial & 0xF) <= 0xA) {
-        report.bBatteryLvlSpecial = (report.bBatteryLvlSpecial & ~0xF) | ((battery.percentage + 5) / 10);
-      }
-    }
-
+    vigem::update_battery(gamepad.report.ds4, battery);
     ds4_update_ts_and_send(vigem, battery.id.globalIndex);
   }
 
@@ -1274,6 +1646,11 @@ namespace platf {
     }
 
     const auto raw = (input_raw_t *) input->get();
+    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
+      gps.clear();
+      return gps;
+    }
+
     if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
       gps = vigembus_supported_gamepads(raw->vigem != nullptr);
       return gps;
@@ -1310,7 +1687,7 @@ namespace platf {
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = 0;
 
-    if (virtualhid::configured_gamepad_supports_controller_extensions()) {
+    if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && virtualhid::configured_gamepad_supports_controller_extensions()) {
       caps |= platform_caps::controller_touch;
     }
 

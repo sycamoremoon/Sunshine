@@ -9,25 +9,37 @@
    * @def TRAY_ICON
    * @brief Path to the default system tray icon.
    */
-  #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
+  #ifdef __APPLE__
+    #define TRAY_ICON WEB_DIR "images/macos-tray-sunshine.svg"
+  #else
+    #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
+  #endif
   /**
    * @def TRAY_ICON_PLAYING
    * @brief Path to the system tray icon used while streaming.
    */
-  #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
+  #ifdef __APPLE__
+    #define TRAY_ICON_PLAYING WEB_DIR "images/macos-tray-playing.svg"
+  #else
+    #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
+  #endif
   /**
    * @def TRAY_ICON_PAUSING
    * @brief Path to the system tray icon used while streaming is paused.
    */
-  #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
+  #ifdef __APPLE__
+    #define TRAY_ICON_PAUSING WEB_DIR "images/macos-tray-pausing.svg"
+  #else
+    #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
+  #endif
   /**
    * @def TRAY_ICON_LOCKED
-   * @brief Path to the system tray icon used for pairing requests.
+   * @brief Path to the notification icon used for pairing requests.
    */
   #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked.svg"
   /**
    * @def TRAY_ICON_VIRTUALHID
-   * @brief Path to the Virtual HID Driver notification icon.
+   * @brief Path to the Virtual HID Broker notification icon.
    */
   #define TRAY_ICON_VIRTUALHID WEB_DIR "images/logo-libvirtualhid.svg"
 
@@ -65,7 +77,7 @@
   // lib includes
   #include <boost/filesystem.hpp>
   #include <tray.h>
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__APPLE__)
     #include <libvirtualhid/license.hpp>
   #endif
 
@@ -77,7 +89,10 @@
   #include "platform/common.h"
   #include "process.h"
   #include "src/entry_handler.h"
+  #include "string_hash.h"
   #include "system_tray.h"
+  #include "thread_safe.h"
+  #include "updates.h"
   #ifdef _WIN32
     #include "platform/windows/utf_utils.h"
   #endif
@@ -108,6 +123,15 @@ namespace system_tray {
     }
 
     /**
+     * @brief Store the latest notice until the desktop is ready.
+     * @return Pending notification protected by tray_state_mutex().
+     */
+    std::optional<updates::result_t> &pending_update() {
+      static std::optional<updates::result_t> result;
+      return result;
+    }
+
+    /**
      * @brief Access the owned tray worker thread.
      *
      * @return Worker thread used by the threaded tray lifecycle.
@@ -117,26 +141,9 @@ namespace system_tray {
       return worker;
     }
 
+  #if defined(_WIN32) || defined(__APPLE__)
     /**
-     * @brief Hash string-like resource paths without allocating temporary strings.
-     */
-    struct transparent_string_hash_t {
-      using is_transparent = void;  ///< Enable heterogeneous unordered-map lookup.
-
-      /**
-       * @brief Hash a string view.
-       *
-       * @param value String view to hash.
-       * @return Hash value for the supplied text.
-       */
-      std::size_t operator()(const std::string_view value) const noexcept {
-        return std::hash<std::string_view> {}(value);
-      }
-    };
-
-  #ifdef _WIN32
-    /**
-     * @brief Access storage for dynamic Virtual HID Driver license menu labels.
+     * @brief Access storage for dynamic Virtual HID Broker license menu labels.
      *
      * @return Persistent string storage backing the tray menu label pointers.
      */
@@ -146,7 +153,7 @@ namespace system_tray {
     }
 
     /**
-     * @brief Access storage for the Virtual HID Driver compatibility notification.
+     * @brief Access storage for the Virtual HID Broker compatibility notification.
      *
      * @return Persistent string storage backing the tray notification pointer.
      */
@@ -155,13 +162,14 @@ namespace system_tray {
       return notification_text;
     }
 
+    #ifdef _WIN32
     /**
-     * @brief Access persistent storage for the Virtual HID Driver benefits menu.
+     * @brief Access persistent storage for the Virtual HID Broker benefits menu.
      *
      * The tray C API requires a mutable submenu pointer even though Sunshine
      * treats these entries as immutable.
      *
-     * @return Persistent Virtual HID Driver benefits menu storage.
+     * @return Persistent Virtual HID Broker benefits menu storage.
      */
     std::array<struct tray_menu, 5> &virtualhid_benefits_menu_storage() {
       static std::array<struct tray_menu, 5> benefits_menu {{
@@ -173,11 +181,12 @@ namespace system_tray {
       }};
       return benefits_menu;
     }
+    #endif
   #endif
   }  // namespace
 
-  #ifdef _WIN32
-  constexpr auto LIBVIRTUALHID_RELEASES_URL = "https://github.com/LizardByte/libvirtualhid/releases/latest"sv;  ///< Latest Virtual HID Driver release.
+  #if defined(_WIN32) || defined(__APPLE__)
+  constexpr auto LIBVIRTUALHID_RELEASES_URL = "https://github.com/LizardByte/libvirtualhid/releases/latest"sv;  ///< Latest Virtual HID Broker release.
   #endif
 
   void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item) {
@@ -197,14 +206,18 @@ namespace system_tray {
     platf::open_url("https://www.paypal.com/paypalme/ReenigneArcher");
   }
 
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__APPLE__)
   void tray_virtualhid_license_cb([[maybe_unused]] struct tray_menu *item) {
-    BOOST_LOG(info) << "Opening Virtual HID Driver license settings from system tray"sv;
+    BOOST_LOG(info) << "Opening Virtual HID Broker license settings from system tray"sv;
+    #ifdef _WIN32
     launch_ui(config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS ? "/config#gamepad_driver" : "/troubleshooting#virtualhid-license");
+    #else
+    launch_ui("/troubleshooting#virtualhid-license");
+    #endif
   }
 
   void tray_virtualhid_download_cb([[maybe_unused]] struct tray_menu *item) {
-    BOOST_LOG(info) << "Opening Virtual HID Driver download from system tray"sv;
+    BOOST_LOG(info) << "Opening Virtual HID Broker download from system tray"sv;
     platf::open_url(std::string {LIBVIRTUALHID_RELEASES_URL});
   }
   #endif
@@ -261,9 +274,9 @@ namespace system_tray {
     lifetime::exit_sunshine(0, true);
   }
 
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__APPLE__)
   /**
-   * @brief Create the initial Virtual HID Driver license submenu.
+   * @brief Create the initial Virtual HID Broker license submenu.
    *
    * @return Menu storage with a checking state, benefits, license settings, and driver download.
    */
@@ -272,25 +285,45 @@ namespace system_tray {
     menu[0] = {.text = "Status: Checking", .disabled = 1};
     menu[1] = {.text = "-"};
     menu[2] = {.text = "Get/Manage License", .cb = tray_virtualhid_license_cb};
-    menu[3] = {.text = "Virtual HID Driver Benefits", .submenu = virtualhid_benefits_menu_storage().data()};
-    menu[4] = {.text = "Download Virtual HID Driver", .cb = tray_virtualhid_download_cb};
+    #ifdef _WIN32
+    menu[3] = {.text = "Virtual HID Broker Benefits", .submenu = virtualhid_benefits_menu_storage().data()};
+    menu[4] = {.text = "Download Virtual HID Broker", .cb = tray_virtualhid_download_cb};
+    #else
+    menu[3] = {.text = "Download Virtual HID Broker", .cb = tray_virtualhid_download_cb};
+    #endif
     return menu;
   }
 
-  static auto virtualhid_license_menu = initial_virtualhid_license_menu();  ///< Virtual HID Driver license submenu.
+  static auto virtualhid_license_menu = initial_virtualhid_license_menu();  ///< Virtual HID Broker license submenu.
+  #endif
+
+  #ifdef __APPLE__
+  /**
+   * @brief Leave macOS tray menu presentation to Qt's native status item.
+   *
+   * Qt opens an attached context menu on mouse press. Supplying a callback
+   * prevents the tray library from opening a second popup on activation.
+   *
+   * @param tray_icon Tray icon that received the click.
+   */
+  void tray_native_menu_click_cb([[maybe_unused]] struct tray *tray_icon) {
+  }
   #endif
 
   // Tray menu
   static struct tray tray = {
     .icon = TRAY_ICON,
     .tooltip = PROJECT_NAME,
+  #ifdef __APPLE__
+    .cb = tray_native_menu_click_cb,
+  #endif
     .menu =
       (struct tray_menu[]) {
         // Tray menu labels currently use the project's English source strings.
         {.text = "Open Sunshine", .cb = tray_open_ui_cb},
         {.text = "-"},
-  #ifdef _WIN32
-        {.text = "Virtual HID Driver", .submenu = virtualhid_license_menu.data()},
+  #if defined(_WIN32) || defined(__APPLE__)
+        {.text = "Virtual HID Broker", .submenu = virtualhid_license_menu.data()},
         {.text = "-"},
   #endif
         {.text = "Donate",
@@ -306,11 +339,14 @@ namespace system_tray {
   #ifdef _WIN32
         {.text = "Reset Display Device Config", .cb = tray_reset_display_device_config_cb},
   #endif
+        {.text = "Check for Updates", .cb = [](struct tray_menu *) {
+           updates::request_check();
+         }},
         {.text = "Restart", .cb = tray_restart_cb},
         {.text = "Quit", .cb = tray_quit_cb},
         {.text = nullptr}
       },
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__APPLE__)
     .iconPathCount = 5,
     .allIconPaths = {TRAY_ICON, TRAY_ICON_LOCKED, TRAY_ICON_PLAYING, TRAY_ICON_PAUSING, TRAY_ICON_VIRTUALHID},
   #else
@@ -336,7 +372,7 @@ namespace system_tray {
     tray.notification_text = nullptr;
     tray.notification_title = nullptr;
     tray.notification_cb = nullptr;
-    #ifdef _WIN32
+    #if defined(_WIN32) || defined(__APPLE__)
     virtualhid_license_menu_text_storage() = {};
     virtualhid_driver_notification_text_storage().clear();
     virtualhid_license_menu = initial_virtualhid_license_menu();
@@ -344,9 +380,9 @@ namespace system_tray {
   }
   #endif
 
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__APPLE__)
   /**
-   * @brief Return the user-visible label for a Virtual HID Driver license state.
+   * @brief Return the user-visible label for a Virtual HID Broker license state.
    *
    * @param state License state reported by libvirtualhid.
    * @return Short state label suitable for a tray menu.
@@ -398,7 +434,7 @@ namespace system_tray {
   }
 
   /**
-   * @brief Assign text and behavior to one Virtual HID Driver submenu item.
+   * @brief Assign text and behavior to one Virtual HID Broker submenu item.
    *
    * @tparam Callback Callback type accepted by the tray library.
    * @param index Submenu index to populate.
@@ -423,7 +459,7 @@ namespace system_tray {
   }
 
   /**
-   * @brief Rebuild the Virtual HID Driver submenu for the latest license state.
+   * @brief Rebuild the Virtual HID Broker submenu for the latest license state.
    *
    * @param license Latest machine license details.
    */
@@ -446,13 +482,17 @@ namespace system_tray {
       set_virtualhid_license_menu_item(
         3,
         license.activation_limit == 0 ?
-          "Machine activations: Not reported" :
-          std::format("Machine activations: {} / {}", license.activation_usage, license.activation_limit),
+          "Machine activation limit: Not reported" :
+          std::format("Machine activation limit: {}", license.activation_limit),
         true
       );
     } else {
       set_virtualhid_license_menu_item(1, std::string {virtualhid_license_state_detail(license.state)}, true);
+    #ifdef _WIN32
       set_virtualhid_license_menu_item(2, "Driver-backed keyboard, mouse, and gamepads are locked", true);
+    #else
+      set_virtualhid_license_menu_item(2, "Virtual gamepads are locked", true);
+    #endif
       set_virtualhid_license_menu_item(
         3,
         license.service_available ? "License service: Available" : "License service: Unavailable",
@@ -461,9 +501,13 @@ namespace system_tray {
     }
     virtualhid_license_menu[4] = {.text = "-"};
     set_virtualhid_license_menu_item(5, "Get/Manage License", false, tray_virtualhid_license_cb);
-    set_virtualhid_license_menu_item(6, "Virtual HID Driver Benefits", false);
+    #ifdef _WIN32
+    set_virtualhid_license_menu_item(6, "Virtual HID Broker Benefits", false);
     virtualhid_license_menu[6].submenu = virtualhid_benefits_menu_storage().data();
-    set_virtualhid_license_menu_item(7, "Download Virtual HID Driver", false, tray_virtualhid_download_cb);
+    set_virtualhid_license_menu_item(7, "Download Virtual HID Broker", false, tray_virtualhid_download_cb);
+    #else
+    set_virtualhid_license_menu_item(6, "Download Virtual HID Broker", false, tray_virtualhid_download_cb);
+    #endif
   }
 
   /**
@@ -481,16 +525,17 @@ namespace system_tray {
     clear_tray_notification();
     rebuild_virtualhid_license_menu(license);
 
-    if (config::input.gamepad_driver.empty()) {
-      tray.notification_title = "Choose a Gamepad Driver";
+    #ifdef _WIN32
+    if (config::input.controller && config::input.gamepad_driver.empty()) {
+      tray.notification_title = "Choose a Gamepad Backend";
       tray.notification_text =
-        "Choose a driver in Input settings. Virtual HID Driver is a paid upgrade; ViGEmBus is limited and has reached end of life.";
+        "Choose a gamepad backend in Input settings. Virtual HID Broker is a paid upgrade; ViGEmBus is limited and has reached end of life.";
       tray.notification_icon = tray.allIconPaths[4];
       tray.notification_cb = []() {
         launch_ui("/config#gamepad_driver");
       };
-    } else if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS && notify_if_unlicensed && !license.licensed()) {
-      tray.notification_title = "Virtual HID Driver License";
+    } else if (config::input.controller && config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS && notify_if_unlicensed && !license.licensed()) {
+      tray.notification_title = "Virtual HID Broker License";
       tray.notification_text =
         "Get or manage a license, or use the limited, end-of-life ViGEmBus driver.";
       tray.notification_icon = tray.allIconPaths[4];
@@ -498,6 +543,24 @@ namespace system_tray {
         launch_ui("/troubleshooting#virtualhid-license");
       };
     }
+    #else
+    if (config::input.controller && config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && notify_if_unlicensed && !license.licensed()) {
+      if (license.service_available) {
+        tray.notification_title = "Virtual HID Broker License";
+        tray.notification_text = "Activate a machine license to use virtual gamepads. Click to manage the license.";
+        tray.notification_cb = []() {
+          launch_ui("/troubleshooting#virtualhid-license");
+        };
+      } else {
+        tray.notification_title = "Virtual HID Broker Is Unavailable";
+        tray.notification_text = "Install and start Virtual HID Broker to use virtual gamepads. Click to download.";
+        tray.notification_cb = []() {
+          tray_virtualhid_download_cb(nullptr);
+        };
+      }
+      tray.notification_icon = tray.allIconPaths[4];
+    }
+    #endif
 
     if (tray_initialized_state().load()) {
       tray_update(&tray);
@@ -515,9 +578,14 @@ namespace system_tray {
     const bool version_compatible,
     const std::string_view supported_versions
   ) {
-    if (config::input.gamepad_driver.empty() || config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS || !installed || version_compatible) {
+    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE || !installed || version_compatible) {
       return;
     }
+    #ifdef _WIN32
+    if (config::input.gamepad_driver.empty() || config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
+      return;
+    }
+    #endif
 
     const std::scoped_lock lock(tray_state_mutex());
     clear_tray_notification();
@@ -525,11 +593,11 @@ namespace system_tray {
     const auto displayed_version = version.empty() ? "unknown" : std::format("v{}", version);
     auto &notification_text = virtualhid_driver_notification_text_storage();
     notification_text = std::format(
-      "Installed Virtual HID Driver {} is not supported by this version of Sunshine. Supported versions: {}. Restart Sunshine after updating. Click for instructions.",
+      "Installed Virtual HID Broker {} is not supported by this version of Sunshine. Supported versions: {}. Restart Sunshine after updating. Click for instructions.",
       displayed_version,
       supported_versions
     );
-    tray.notification_title = "Update Virtual HID Driver";
+    tray.notification_title = "Update Virtual HID Broker";
     tray.notification_text = notification_text.c_str();
     tray.notification_icon = tray.allIconPaths[4];
     tray.notification_cb = []() {
@@ -570,7 +638,7 @@ namespace system_tray {
 
   #if defined(_WIN32) || defined(__APPLE__)
     // Simple cache ensures our string pointers live forever.
-    static std::unordered_map<std::string, std::string, transparent_string_hash_t, std::equal_to<>> g_cache;
+    static std::unordered_map<std::string, std::string, util::transparent_string_hash, std::equal_to<>> g_cache;
     auto search = g_cache.find(std::string_view {relativePath});
     if (search != g_cache.end()) {
       return search->second.c_str();
@@ -633,6 +701,25 @@ namespace system_tray {
   }
 
   /**
+   * @brief Get the colored artwork for a tray state notification.
+   * @param icon_index Index of the state in the tray icon paths.
+   * @return Path to the notification artwork.
+   */
+  static const char *notification_icon_path(const std::size_t icon_index) {
+  #ifdef __APPLE__
+    constexpr std::array notification_icons {
+      WEB_DIR "images/logo-sunshine.svg",
+      TRAY_ICON_LOCKED,
+      WEB_DIR "images/sunshine-playing.svg",
+      WEB_DIR "images/sunshine-pausing.svg",
+    };
+    return GetResourcePath(notification_icons[icon_index]);
+  #else
+    return tray.allIconPaths[icon_index];
+  #endif
+  }
+
+  /**
    * @brief Resolve tray icons against the current executable or application bundle.
    */
   void resolve_tray_icon_paths() {
@@ -666,6 +753,12 @@ namespace system_tray {
     resolve_tray_icon_paths();
   }
   #endif
+
+  /**
+   * @brief Deliver one update notification while holding the tray state mutex.
+   * @param result Update check to display without changing the streaming state.
+   */
+  static void display_update_notification(const updates::result_t &result);
 
   /**
    * @brief Initialize the tray, optionally observing an owning thread's stop request.
@@ -750,11 +843,21 @@ namespace system_tray {
       if (stop_token.stop_requested()) {
         return 1;
       }
-      if (tray_init(&tray) < 0) {
+  #ifdef __APPLE__
+      const int result = tray_init_with_options(&tray, TRAY_OPTION_TEMPLATE_ICON);
+  #else
+      const int result = tray_init(&tray);
+  #endif
+      if (result < 0) {
         BOOST_LOG(warning) << "Failed to create system tray"sv;
         return 1;
       }
 
+      // Publish readiness only after the pending notice so a newer result cannot overtake it.
+      if (auto &notice = pending_update(); notice) {
+        display_update_notification(*notice);
+        notice.reset();
+      }
       tray_initialized_state().store(true);
     }
 
@@ -776,12 +879,24 @@ namespace system_tray {
     return tray_loop(1);
   }
 
+  void run_tray_until_exit(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) {
+    if (!tray_initialized_state().load()) {
+      BOOST_LOG(info) << "System tray is unavailable; continuing without it"sv;
+      shutdown_event->view();
+      return;
+    }
+
+    while (process_tray_events() == 0);
+    shutdown_event->raise(true);
+  }
+
   int end_tray() {
     auto &worker = tray_worker_thread();
     worker.request_stop();
 
     {
       const std::scoped_lock lock(tray_state_mutex());
+      pending_update().reset();
       if (tray_initialized_state().exchange(false)) {
         tray_exit();
       }
@@ -791,6 +906,51 @@ namespace system_tray {
       worker.join();
     }
     return 0;
+  }
+
+  void show_update_result(const updates::result_t &result) {
+    // A repeated manual check opens the release notes without another update notification.
+    using enum updates::status_e;
+    if (result.status == reported && result.upstream.empty()) {
+      launch_ui();
+      return;
+    }
+
+    const std::scoped_lock lock(tray_state_mutex());
+    if (!tray_initialized_state().load()) {
+      pending_update() = result;
+      return;
+    }
+    display_update_notification(result);
+  }
+
+  static void display_update_notification(const updates::result_t &result) {
+    using enum updates::status_e;
+    static std::string message;
+    tray.notification_title = "Sunshine Updates";
+    tray.notification_cb = nullptr;
+    if (!result.upstream.empty()) {
+      message = std::format("Sunshine {} is on GitHub. ", result.upstream);
+      if (result.status == failed) {
+        message += "Could not verify your package source.";
+      } else if (result.status == available) {
+        message += std::format("Your package source has {} so far.", result.tag);
+      } else {
+        message += "Not yet available from your package source.";
+      }
+    } else if (result.status == available) {
+      message = std::format("Sunshine {} is available. Click to view release notes.", result.tag);
+    } else {
+      message = result.status == current ? "Sunshine is up to date." : "Could not check for updates. Try again later.";
+    }
+    if (result.status == available || !result.upstream.empty()) {
+      tray.notification_cb = []() {
+        launch_ui();
+      };
+    }
+    tray.notification_text = message.c_str();
+    tray.notification_icon = notification_icon_path(0);
+    tray_update(&tray);
   }
 
   void update_tray_playing(std::string app_name) {
@@ -808,10 +968,12 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[2];
     tray.notification_title = "Stream Started";
 
-    static std::string msg = std::format("Streaming started for {}", app_name);
+    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
+    static std::string msg;
+    msg = std::format("Streaming started for {}", app_name);
     tray.notification_text = msg.c_str();
     tray.tooltip = msg.c_str();
-    tray.notification_icon = tray.allIconPaths[2];
+    tray.notification_icon = notification_icon_path(2);
     tray_update(&tray);
   }
 
@@ -828,12 +990,14 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[3];
     tray_update(&tray);
 
-    static std::string msg = std::format("Streaming paused for {}", app_name);
+    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
+    static std::string msg;
+    msg = std::format("Streaming paused for {}", app_name);
     tray.icon = tray.allIconPaths[3];
     tray.notification_title = "Stream Paused";
     tray.notification_text = msg.c_str();
     tray.tooltip = msg.c_str();
-    tray.notification_icon = tray.allIconPaths[3];
+    tray.notification_icon = notification_icon_path(3);
     tray_update(&tray);
   }
 
@@ -850,9 +1014,11 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[0];
     tray_update(&tray);
 
-    static std::string msg = std::format("Application {} successfully stopped", app_name);
+    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
+    static std::string msg;
+    msg = std::format("Application {} successfully stopped", app_name);
     tray.icon = tray.allIconPaths[0];
-    tray.notification_icon = tray.allIconPaths[0];
+    tray.notification_icon = notification_icon_path(0);
     tray.notification_title = "Application Stopped";
     tray.notification_text = msg.c_str();
     tray.tooltip = PROJECT_NAME;
@@ -874,7 +1040,7 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[0];
     tray.notification_title = "Incoming Pairing Request";
     tray.notification_text = "Click here to complete the pairing process";
-    tray.notification_icon = tray.allIconPaths[1];
+    tray.notification_icon = notification_icon_path(1);
     tray.tooltip = PROJECT_NAME;
     tray.notification_cb = []() {
       launch_ui("/pin");
